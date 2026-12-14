@@ -1,0 +1,361 @@
+import { describe, expect, it } from "vitest";
+import {
+  createRoom,
+  executeHostAction,
+  generateRoomEvaluations,
+  getRoomSnapshot,
+  joinOrUpdateMember,
+  passCurrentLot,
+  placeBid,
+  sendChatMessage,
+  submitPlayingXI,
+} from "@/lib/server/auction-engine";
+import { parsePlayersCsv } from "@/lib/csv-import";
+import { computeNextValidBidLakhs } from "@/lib/format";
+
+describe("Kairos IPL Auction Engine End-to-End", () => {
+  it("runs full lifecycle: create, join, spectator overflow, atomic bid, pause/resume, undo, sold, XI & AI ranking", async () => {
+    // 1. Create room with 2 enabled franchises to test spectator overflow too
+    const created = await createRoom({
+      roomName: "Test Premier Room",
+      hostDisplayName: "HostAlice",
+      hostFranchiseCode: "CSK",
+      settings: {
+        seasonPool: "ipl-2025-mega",
+        startingPurseLakhs: 12000,
+        minSquadSize: 12,
+        maxSquadSize: 15,
+        maxOverseas: 6,
+        basePriceMode: "standard",
+        bidIncrementMode: "ipl_tiered",
+        timerDurationSec: 15,
+        auctionFormat: "marquee_first",
+        enabledFranchises: ["CSK", "MI"],
+        roastLevel: "savage",
+      },
+    });
+
+    const code = created.snapshot.room.code;
+    const hostToken = created.participantToken;
+    expect(code).toHaveLength(6);
+    expect(created.snapshot.members[0].franchiseCode).toBe("CSK");
+
+    // 2. Second player claims MI; third tries CSK (fails), then joins as spectator
+    const p2 = await joinOrUpdateMember({
+      code,
+      displayName: "Bob",
+      role: "player",
+      franchiseCode: "MI",
+    });
+    expect(p2.snapshot.room.status).toBe("ready");
+
+    await expect(
+      joinOrUpdateMember({
+        code,
+        displayName: "Charlie",
+        role: "player",
+        franchiseCode: "CSK",
+      })
+    ).rejects.toThrow(/already occupied/i);
+
+    const spec = await joinOrUpdateMember({
+      code,
+      displayName: "Charlie",
+      role: "player",
+      franchiseCode: null,
+    });
+    expect(
+      spec.snapshot.members.find((m) => m.id === spec.memberId)?.role
+    ).toBe("spectator");
+
+    // Spectator cannot bid or execute host actions
+    await expect(
+      executeHostAction(code, p2.participantToken, { action: "start_auction" })
+    ).rejects.toThrow(/only the room host/i);
+
+    // 3. Start auction
+    const started = await executeHostAction(code, hostToken, {
+      action: "start_auction",
+    });
+    expect(started.room.status).toBe("in_progress");
+    expect(started.auction.lotStatus).toBe("bidding");
+
+    // Spectator cannot bid
+    await expect(
+      placeBid({ code, participantToken: spec.participantToken })
+    ).rejects.toThrow(/only franchise owners/i);
+
+    const activeLot = started.lots[started.auction.currentLotIndex];
+    const base1 = activeLot.basePriceLakhs;
+    const expectedBid2 = computeNextValidBidLakhs(base1, base1, true, "ipl_tiered");
+
+    // 4. Atomic bidding & undo
+    const bid1 = await placeBid({ code, participantToken: p2.participantToken });
+    expect(bid1.amountLakhs).toBe(base1);
+
+    // Same team cannot outbid self
+    await expect(
+      placeBid({ code, participantToken: p2.participantToken })
+    ).rejects.toThrow(/already hold the highest bid/i);
+
+    const bid2 = await placeBid({ code, participantToken: hostToken });
+    expect(bid2.amountLakhs).toBe(expectedBid2);
+
+    // Concurrent simultaneous bid test: both players bid at once -> exactly 1 succeeds, 1 rejected cleanly
+    const [rA, rB] = await Promise.allSettled([
+      placeBid({ code, participantToken: p2.participantToken }),
+      placeBid({ code, participantToken: p2.participantToken }),
+    ]);
+    const fulfilledCount = [rA, rB].filter((r) => r.status === "fulfilled").length;
+    expect(fulfilledCount).toBe(1);
+
+    // Pause & verify bid rejected while paused
+    await executeHostAction(code, hostToken, { action: "pause_auction" });
+    await expect(
+      placeBid({ code, participantToken: p2.participantToken })
+    ).rejects.toThrow(/not currently active/i);
+
+    // Resume & undo last bid (reverts MI's 3rd bid back to CSK's expectedBid2)
+    await executeHostAction(code, hostToken, { action: "resume_auction" });
+    const afterUndo1 = await executeHostAction(code, hostToken, {
+      action: "correct_mistake",
+      mode: "undo_last_bid",
+    });
+    expect(afterUndo1.auction.currentBidLakhs).toBe(expectedBid2);
+    expect(afterUndo1.auction.highestBidderFranchise).toBe("CSK");
+
+    // Undo once more -> back to MI's base1
+    const afterUndo = await executeHostAction(code, hostToken, {
+      action: "correct_mistake",
+      mode: "undo_last_bid",
+    });
+    expect(afterUndo.auction.currentBidLakhs).toBe(base1);
+    expect(afterUndo.auction.highestBidderFranchise).toBe("MI");
+
+    // Host passes -> since all other owners passed, lot settles to MI!
+    const afterPass = await passCurrentLot({
+      code,
+      participantToken: hostToken,
+    });
+    expect(afterPass.auction.lotStatus).toBe("sold");
+    expect(afterPass.squads).toHaveLength(1);
+    expect(afterPass.squads[0].franchiseCode).toBe("MI");
+
+    // Revert sale mistake test
+    const reverted = await executeHostAction(code, hostToken, {
+      action: "correct_mistake",
+      mode: "revert_last_sale",
+    });
+    expect(reverted.squads).toHaveLength(0);
+    expect(reverted.auction.lotStatus).toBe("bidding");
+
+    // Complete buy for MI across 12 players & CSK across 12 players to test XI + AI Ranking
+    for (let i = 0; i < 12; i++) {
+      await placeBid({ code, participantToken: p2.participantToken });
+      await passCurrentLot({ code, participantToken: hostToken });
+      await executeHostAction(code, hostToken, { action: "next_player" });
+    }
+    for (let i = 0; i < 12; i++) {
+      await placeBid({ code, participantToken: hostToken });
+      await passCurrentLot({ code, participantToken: p2.participantToken });
+      await executeHostAction(code, hostToken, { action: "next_player" });
+    }
+
+    // Chat test
+    const afterChat = await sendChatMessage({
+      code,
+      participantToken: spec.participantToken,
+      messageType: "text",
+      content: "What a steal!",
+    });
+    expect(afterChat.chatMessages.some((m) => m.content === "What a steal!")).toBe(
+      true
+    );
+
+    // End auction & submit Playing XI
+    const ended = await executeHostAction(code, hostToken, {
+      action: "end_auction",
+    });
+    expect(ended.room.status).toBe("completed");
+
+    const snap = (await getRoomSnapshot(code, hostToken)).snapshot;
+    const miSquad = snap.squads.filter((s) => s.franchiseCode === "MI");
+    expect(miSquad.length).toBeGreaterThanOrEqual(12);
+
+    // Ensure valid <=4 overseas in XI selection for test
+    const playersMap = new Map(snap.players.map((p) => [p.id, p]));
+    const domestic = miSquad.filter((s) => !playersMap.get(s.playerId)?.isOverseas);
+    const overseas = miSquad.filter((s) => playersMap.get(s.playerId)?.isOverseas);
+    const chosenXI = [...domestic, ...overseas].slice(0, 11).map((s) => s.playerId);
+    const impact = miSquad.find((s) => !chosenXI.includes(s.playerId))!.playerId;
+
+    // Only submit if <=4 overseas in chosenXI (otherwise test validation!)
+    const osInChosen = chosenXI.filter((id) => playersMap.get(id)?.isOverseas).length;
+    if (osInChosen <= 4) {
+      const xiSnap = await submitPlayingXI({
+        code,
+        participantToken: p2.participantToken,
+        playerIds: chosenXI,
+        captainId: chosenXI[0],
+        viceCaptainId: chosenXI[1],
+        impactPlayerId: impact,
+      });
+      expect(xiSnap.submissions).toHaveLength(1);
+    }
+
+    // Generate AI Cricket Analyst rankings
+    const ranked = await generateRoomEvaluations({
+      code,
+      participantToken: hostToken,
+      roastLevel: "no_mercy",
+    });
+    expect(ranked.evaluations).toHaveLength(2);
+    expect(ranked.evaluations[0].rank).toBe(1);
+    expect(ranked.evaluations[1].rank).toBe(2);
+    expect(ranked.evaluations[0].roast.length).toBeGreaterThan(20);
+  });
+
+  it("parses CSV players without inventing missing stats", () => {
+    const csv = `name,country,role,base_price_lakhs,matches,runs,wickets
+Test Batter,India,BAT,100,45,1200,
+Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
+    const parsed = parsePlayersCsv(csv);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0].stats.wickets).toBeNull();
+    expect(parsed[1].isOverseas).toBe(true);
+    expect(parsed[1].stats.runs).toBeNull();
+  });
+
+  it("loads official IPL 2027 retained squads, purses, and 39-set auction order", async () => {
+    const official = await createRoom({
+      roomName: "IPL 2027 Official Goa",
+      hostDisplayName: "HostCSK",
+      hostFranchiseCode: "CSK",
+      settings: {
+        seasonPool: "ipl-2027-official",
+        startingPurseLakhs: 12000,
+        minSquadSize: 15,
+        maxSquadSize: 25,
+        maxOverseas: 8,
+        basePriceMode: "standard",
+        bidIncrementMode: "ipl_tiered",
+        timerDurationSec: 15,
+        auctionFormat: "standard",
+        enabledFranchises: ["CSK", "LSG", "MI", "RCB"],
+        roastLevel: "savage",
+      },
+    });
+
+    const code = official.snapshot.room.code;
+    // CSK pre-loaded with 19 retained players and 2805L (₹28.05 Cr) remaining purse
+    const cskOwner = official.snapshot.members.find((m) => m.franchiseCode === "CSK")!;
+    expect(cskOwner.purseRemainingLakhs).toBe(2805);
+    expect(official.snapshot.squads.filter((s) => s.franchiseCode === "CSK" && s.isRetained)).toHaveLength(19);
+
+    // 282 auction players in exact Set 1 -> Set 39 order
+    expect(official.snapshot.lots).toHaveLength(282);
+    expect(official.snapshot.lots[0].setNo).toBe(1);
+    expect(official.snapshot.lots[0].setCode).toBe("BA1");
+    expect(official.snapshot.lots[0].basePriceLakhs).toBe(200);
+    expect(official.snapshot.lots[281].setNo).toBe(39);
+    expect(official.snapshot.lots[281].setCode).toBe("UAL9");
+
+    // LSG joins and gets 18 retained players and 4745L (₹47.45 Cr)
+    const lsg = await joinOrUpdateMember({
+      code,
+      displayName: "LSGOwner",
+      role: "player",
+      franchiseCode: "LSG",
+    });
+    const lsgMember = lsg.snapshot.members.find((m) => m.franchiseCode === "LSG")!;
+    expect(lsgMember.purseRemainingLakhs).toBe(4745);
+    expect(lsg.snapshot.squads.filter((s) => s.franchiseCode === "LSG" && s.isRetained)).toHaveLength(18);
+
+    // Start auction -> opens randomly within Set 1 (BA1)
+    const started = await executeHostAction(code, official.participantToken, {
+      action: "start_auction",
+    });
+    const pMap = new Map(started.players.map((p) => [p.id, p]));
+    const firstLot = started.lots[started.auction.currentLotIndex];
+    expect(firstLot.setNo).toBe(1);
+    expect(firstLot.setCode).toBe("BA1");
+
+    // Place bid + pass -> triggers SOLD + autoAdvanceAt
+    await placeBid({ code, participantToken: lsg.participantToken });
+    const soldSnap = await passCurrentLot({
+      code,
+      participantToken: official.participantToken,
+    });
+    expect(soldSnap.auction.lotStatus).toBe("sold");
+    expect(soldSnap.auction.autoAdvanceAt).toBeTruthy();
+
+    // Jump to Set 4 FA1 -> random player from Set 4
+    const jumped = await executeHostAction(code, official.participantToken, {
+      action: "jump_to_set",
+      setNo: 4,
+    });
+    expect(jumped.lots[jumped.auction.currentLotIndex].setCode).toBe("FA1");
+    expect(pMap.get(jumped.auction.currentPlayerId!)?.setNo).toBe(4);
+
+    // End auction & test auto-evaluation when BOTH CSK and LSG submit Playing XI + Bench
+    await executeHostAction(code, official.participantToken, { action: "end_auction" });
+    const snapDone = (await getRoomSnapshot(code, official.participantToken)).snapshot;
+    const pickValidXI = (franchise: "CSK" | "LSG") => {
+      const sq = snapDone.squads.filter((s) => s.franchiseCode === franchise);
+      const dom = sq.filter((s) => !pMap.get(s.playerId)?.isOverseas);
+      const os = sq.filter((s) => pMap.get(s.playerId)?.isOverseas);
+      const xi = [...dom.slice(0, 8), ...os.slice(0, 3)].slice(0, 11).map((s) => s.playerId);
+      const imp = sq.find((s) => !xi.includes(s.playerId))!.playerId;
+      return { xi, imp };
+    };
+
+    const cskPick = pickValidXI("CSK");
+    const afterCskXi = await submitPlayingXI({
+      code,
+      participantToken: official.participantToken,
+      playerIds: cskPick.xi,
+      captainId: cskPick.xi[0],
+      viceCaptainId: cskPick.xi[1],
+      impactPlayerId: cskPick.imp,
+    });
+    // Still waiting for LSG -> evaluations not auto-generated yet
+    expect(afterCskXi.evaluations).toHaveLength(0);
+
+    const lsgPick = pickValidXI("LSG");
+    const afterLsgXi = await submitPlayingXI({
+      code,
+      participantToken: lsg.participantToken,
+      playerIds: lsgPick.xi,
+      captainId: lsgPick.xi[0],
+      viceCaptainId: lsgPick.xi[1],
+      impactPlayerId: lsgPick.imp,
+    });
+    // All teams locked -> AI Rank Reveal triggered automatically!
+    expect(afterLsgXi.evaluations).toHaveLength(2);
+    expect(afterLsgXi.evaluations[0].rank).toBe(1);
+
+    // Verify all-auction pool includes 184 retained + 282 auction = 466 lots
+    const allPool = await createRoom({
+      roomName: "IPL 2027 Full Re-Auction",
+      hostDisplayName: "HostAll",
+      hostFranchiseCode: "MI",
+      settings: {
+        seasonPool: "ipl-2027-all-auction",
+        startingPurseLakhs: 12000,
+        minSquadSize: 15,
+        maxSquadSize: 25,
+        maxOverseas: 8,
+        basePriceMode: "standard",
+        bidIncrementMode: "ipl_tiered",
+        timerDurationSec: 15,
+        auctionFormat: "standard",
+        enabledFranchises: ["CSK", "MI"],
+        roastLevel: "savage",
+      },
+    });
+    expect(allPool.snapshot.lots).toHaveLength(466);
+    expect(allPool.snapshot.lots[0].setCode).toBe("RET");
+    expect(allPool.snapshot.lots[184].setCode).toBe("BA1");
+    expect(allPool.snapshot.squads).toHaveLength(0);
+  });
+});

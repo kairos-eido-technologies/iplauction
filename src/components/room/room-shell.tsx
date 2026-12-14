@@ -1,0 +1,640 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  Gavel,
+  History,
+  Home,
+  Layers,
+  MessageSquare,
+  Palette,
+  Shield,
+  Trophy,
+  Users,
+  Volume2,
+  VolumeX,
+  Wifi,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { FranchiseBadge } from "@/components/franchise-badge";
+import { JoinScreen } from "@/components/room/join-screen";
+import { WaitingLobby } from "@/components/room/waiting-lobby";
+import { LiveAuctionStage } from "@/components/room/live-auction-stage";
+import { ChatPanel } from "@/components/room/chat-panel";
+import { HistoryPanel } from "@/components/room/history-panel";
+import { SquadsPanel } from "@/components/room/squads-panel";
+import { PlayingXIPanel } from "@/components/room/playing-xi-panel";
+import { LeaderboardPanel } from "@/components/room/leaderboard-panel";
+import { UpcomingPanel } from "@/components/room/upcoming-panel";
+import { ROOM_THEMES } from "@/lib/constants";
+import {
+  getStoredParticipantToken,
+  setStoredParticipantToken,
+} from "@/lib/client-session";
+import { getSupabaseBrowser } from "@/lib/supabase/client";
+import type {
+  PublicRoomSnapshot,
+  RoastLevel,
+  RoomMember,
+  RoomThemeId,
+} from "@/types/auction";
+
+type RoomTab = "stage" | "upcoming" | "squads" | "history" | "xi" | "leaderboard";
+
+export function RoomShell({ code }: { code: string }) {
+  const upperCode = code.toUpperCase();
+  const [snapshot, setSnapshot] = useState<PublicRoomSnapshot | null>(null);
+  const [me, setMe] = useState<RoomMember | null>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [activeTab, setActiveTab] = useState<RoomTab>("stage");
+  const [switchingRole, setSwitchingRole] = useState(false);
+  const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [readChatCount, setReadChatCount] = useState(0);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [themeDropdownOpen, setThemeDropdownOpen] = useState(false);
+
+  const prevStatusRef = useRef<string | null>(null);
+  const prevEvalCountRef = useRef<number>(0);
+
+  const applySnapshot = useCallback((next: PublicRoomSnapshot) => {
+    setSnapshot(next);
+    if (
+      prevStatusRef.current &&
+      prevStatusRef.current !== next.room.status
+    ) {
+      if (next.room.status === "in_progress") setActiveTab("stage");
+      if (next.room.status === "completed") setActiveTab("xi");
+    }
+    prevStatusRef.current = next.room.status;
+
+    if (next.evaluations.length > 0 && prevEvalCountRef.current === 0) {
+      setActiveTab("leaderboard");
+    }
+    prevEvalCountRef.current = next.evaluations.length;
+  }, []);
+
+  const fetchSnapshot = useCallback(
+    async (explicitToken?: string | null) => {
+      const tok = explicitToken ?? getStoredParticipantToken(upperCode);
+      const headers: Record<string, string> = {};
+      if (tok) headers["x-participant-token"] = tok;
+
+      const res = await fetch(`/api/rooms/${upperCode}`, {
+        headers,
+        cache: "no-store",
+      });
+      if (res.status === 404) {
+        setNotFound(true);
+        setLoading(false);
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+      applySnapshot(data.snapshot);
+      setMe(data.me ?? null);
+      if (tok) setToken(tok);
+      setLoading(false);
+    },
+    [upperCode, applySnapshot]
+  );
+
+  // Initial load & token hydration
+  useEffect(() => {
+    let active = true;
+    const tok = getStoredParticipantToken(upperCode);
+    const headers: Record<string, string> = {};
+    if (tok) headers["x-participant-token"] = tok;
+
+    fetch(`/api/rooms/${upperCode}`, { headers, cache: "no-store" })
+      .then(async (res) => {
+        if (!active) return;
+        if (res.status === 404) {
+          setNotFound(true);
+          setLoading(false);
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!active) return;
+        applySnapshot(data.snapshot);
+        setMe(data.me ?? null);
+        if (tok) setToken(tok);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [upperCode, applySnapshot]);
+
+  // Real-time SSE + Supabase Broadcast + Reconnect on visibility change
+  useEffect(() => {
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let closed = false;
+
+    const connectSSE = () => {
+      if (closed) return;
+      es = new EventSource(`/api/rooms/${upperCode}/stream`);
+
+      es.addEventListener("snapshot", (event) => {
+        try {
+          const next = JSON.parse((event as MessageEvent).data) as PublicRoomSnapshot;
+          applySnapshot(next);
+          setConnected(true);
+          const tok = getStoredParticipantToken(upperCode);
+          if (tok) {
+            setMe((prevMe) => {
+              if (!prevMe) return null;
+              return next.members.find((m) => m.id === prevMe.id) ?? prevMe;
+            });
+          }
+        } catch {
+          // ignore parse error
+        }
+      });
+
+      es.addEventListener("error", () => {
+        setConnected(false);
+        es?.close();
+        if (!closed) {
+          reconnectTimer = setTimeout(() => {
+            fetchSnapshot();
+            connectSSE();
+          }, 2500);
+        }
+      });
+    };
+
+    connectSSE();
+
+    // Optional Supabase Realtime Broadcast subscription
+    const supabase = getSupabaseBrowser();
+    const channel = supabase
+      ? supabase
+          .channel(`room:${upperCode}`)
+          .on("broadcast", { event: "room_sync" }, () => {
+            fetchSnapshot();
+          })
+          .subscribe()
+      : null;
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        fetchSnapshot();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      closed = true;
+      es?.close();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (supabase && channel) {
+        supabase.removeChannel(channel);
+      }
+    };
+  }, [upperCode, fetchSnapshot, applySnapshot]);
+
+  const authedFetch = async (
+    path: string,
+    body?: Record<string, unknown>
+  ) => {
+    const tok = token ?? getStoredParticipantToken(upperCode);
+    const res = await fetch(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(tok ? { "x-participant-token": tok } : {}),
+      },
+      body: body ? JSON.stringify(body) : "{}",
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || "Action failed");
+    }
+    if (data.snapshot) {
+      applySnapshot(data.snapshot);
+      setMe((prev) =>
+        prev
+          ? data.snapshot.members.find((m: RoomMember) => m.id === prev.id) ??
+            prev
+          : prev
+      );
+    }
+    return data;
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#060A1B] flex items-center justify-center">
+        <div className="text-center space-y-3">
+          <div className="h-10 w-10 animate-spin rounded-full border-4 border-amber-400 border-t-transparent mx-auto" />
+          <p className="text-sm font-semibold text-slate-300">
+            Entering Auction Room {upperCode}...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (notFound || !snapshot) {
+    return (
+      <div className="min-h-screen bg-[#060A1B] flex items-center justify-center px-4">
+        <div className="max-w-md text-center space-y-4 rounded-2xl border border-white/10 bg-slate-900/80 p-8">
+          <h1 className="text-2xl font-black text-white">Room Not Found</h1>
+          <p className="text-sm text-slate-400">
+            Room <span className="font-mono text-amber-400">{upperCode}</span>{" "}
+            does not exist or has expired.
+          </p>
+          <Link href="/">
+            <Button>Back to Home</Button>
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  const theme = ROOM_THEMES[snapshot.room.themeId];
+
+  // Show Join Screen if not yet a member or kicked or switching franchise in lobby
+  if (!me || me.isKicked || switchingRole) {
+    return (
+      <div
+        className="min-h-screen text-slate-100"
+        style={{
+          background: `radial-gradient(circle at top, ${theme.bgSecondary}, ${theme.bgPrimary})`,
+        }}
+      >
+        <header className="border-b border-white/10 bg-slate-950/60 backdrop-blur-md">
+          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
+            <Link
+              href="/"
+              className="inline-flex items-center gap-2 text-sm font-bold text-white"
+            >
+              <Home className="h-4 w-4 text-amber-400" />
+              Kairos IPL
+            </Link>
+            {switchingRole && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setSwitchingRole(false)}
+              >
+                Cancel
+              </Button>
+            )}
+          </div>
+        </header>
+        {me?.isKicked ? (
+          <div className="mx-auto max-w-md px-4 py-16 text-center space-y-3">
+            <h2 className="text-2xl font-black text-rose-400">
+              Removed from Room
+            </h2>
+            <p className="text-sm text-slate-300">
+              You were removed from this auction room by the host.
+            </p>
+            <Link href="/">
+              <Button>Return Home</Button>
+            </Link>
+          </div>
+        ) : (
+          <JoinScreen
+            snapshot={snapshot}
+            onJoined={(nextSnap, newTok) => {
+              setStoredParticipantToken(upperCode, newTok);
+              setToken(newTok);
+              setSnapshot(nextSnap);
+              setSwitchingRole(false);
+              fetchSnapshot(newTok);
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  const isLobby =
+    snapshot.room.status === "waiting" || snapshot.room.status === "ready";
+
+  const tabs: Array<{ id: RoomTab; label: string; icon: typeof Gavel }> = [
+    {
+      id: "stage",
+      label: isLobby ? "Lobby" : "Live Auction",
+      icon: Gavel,
+    },
+    { id: "upcoming", label: "Upcoming Sets", icon: Layers },
+    { id: "squads", label: "Squads", icon: Users },
+    { id: "history", label: "History", icon: History },
+    { id: "xi", label: "Playing XI", icon: Shield },
+    { id: "leaderboard", label: "AI Rankings", icon: Trophy },
+  ];
+
+  return (
+    <div
+      className="min-h-screen text-slate-100 transition-colors duration-300"
+      style={{
+        background: `radial-gradient(circle at 18% 0%, ${theme.bgSecondary} 0%, ${theme.bgPrimary} 72%)`,
+      }}
+    >
+      {/* Top Broadcast Header */}
+      <header className="sticky top-0 z-30 border-b border-white/10 bg-slate-950/75 backdrop-blur-lg">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-3 py-2.5 sm:px-6">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Link
+              href="/"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-400 text-slate-950 font-black"
+              title="Home"
+            >
+              <Gavel className="h-4 w-4" />
+            </Link>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="truncate text-sm font-black text-white sm:text-base">
+                  {snapshot.room.name}
+                </h1>
+                <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-300">
+                  {snapshot.room.code}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                <span className="inline-flex items-center gap-1">
+                  {connected ? (
+                    <Wifi className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <WifiOff className="h-3 w-3 text-rose-400" />
+                  )}
+                  {connected ? "Live Sync" : "Reconnecting..."}
+                </span>
+                <span>•</span>
+                <span className="uppercase font-semibold text-slate-300">
+                  {snapshot.room.status.replace("_", " ")}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Participant Identity Pill */}
+            <div className="hidden sm:flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1">
+              {me.franchiseCode && (
+                <FranchiseBadge code={me.franchiseCode} size="xs" />
+              )}
+              <span className="text-xs font-bold text-white">
+                {me.displayName}
+              </span>
+              <Badge
+                variant={me.role === "player" ? "emerald" : "sky"}
+                className="px-1.5 py-0 text-[10px]"
+              >
+                {me.role === "player" ? "PLAYER" : "SPECTATOR"}
+              </Badge>
+            </div>
+
+            {/* Host Theme Quick Switcher */}
+            {me.isHost && (
+              <div className="relative">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  onClick={() => setThemeDropdownOpen((v) => !v)}
+                  title="Change Room Theme"
+                >
+                  <Palette className="h-4 w-4 text-amber-300" />
+                </Button>
+                {themeDropdownOpen && (
+                  <div className="absolute right-0 mt-2 w-48 rounded-xl border border-white/15 bg-slate-950 p-1.5 shadow-2xl z-50">
+                    {Object.values(ROOM_THEMES).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={async () => {
+                          await authedFetch(`/api/rooms/${upperCode}/host`, {
+                            action: "set_theme",
+                            themeId: t.id as RoomThemeId,
+                          });
+                          setThemeDropdownOpen(false);
+                        }}
+                        className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-semibold cursor-pointer ${
+                          snapshot.room.themeId === t.id
+                            ? "bg-amber-400/20 text-amber-300"
+                            : "text-slate-200 hover:bg-white/10"
+                        }`}
+                      >
+                        <span
+                          className="h-3 w-3 rounded-full"
+                          style={{ backgroundColor: t.accentPrimary }}
+                        />
+                        {t.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => setSoundEnabled((s) => !s)}
+              title={soundEnabled ? "Mute sounds" : "Enable sounds"}
+            >
+              {soundEnabled ? (
+                <Volume2 className="h-4 w-4 text-slate-200" />
+              ) : (
+                <VolumeX className="h-4 w-4 text-slate-500" />
+              )}
+            </Button>
+
+            {/* Mobile Chat Toggle */}
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setMobileChatOpen(true);
+                setReadChatCount(snapshot.chatMessages.length);
+              }}
+              className="lg:hidden relative gap-1.5"
+            >
+              <MessageSquare className="h-4 w-4" />
+              <span className="hidden xs:inline">Chat</span>
+              {!mobileChatOpen &&
+                snapshot.chatMessages.length > readChatCount && (
+                  <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-black text-white">
+                    {snapshot.chatMessages.length - readChatCount}
+                  </span>
+                )}
+            </Button>
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="mx-auto flex max-w-7xl items-center gap-1 overflow-x-auto px-3 pb-2 sm:px-6">
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition cursor-pointer ${
+                  active
+                    ? "bg-amber-400 text-slate-950 shadow"
+                    : "text-slate-300 hover:bg-white/10 hover:text-white"
+                }`}
+              >
+                <tab.icon className="h-3.5 w-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* Main Content + Desktop Side Chat */}
+      <main className="mx-auto max-w-7xl px-3 py-5 sm:px-6">
+        <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
+          <div className="lg:col-span-8 min-w-0">
+            {activeTab === "stage" &&
+              (isLobby ? (
+                <WaitingLobby
+                  snapshot={snapshot}
+                  me={me}
+                  onHostAction={(p) =>
+                    authedFetch(`/api/rooms/${upperCode}/host`, p)
+                  }
+                  onSwitchFranchise={() => setSwitchingRole(true)}
+                />
+              ) : (
+                <LiveAuctionStage
+                  snapshot={snapshot}
+                  me={me}
+                  soundEnabled={soundEnabled}
+                  onBid={() =>
+                    authedFetch(`/api/rooms/${upperCode}/bid`, {
+                      expectedLotIndex: snapshot.auction.currentLotIndex,
+                    })
+                  }
+                  onPass={() => authedFetch(`/api/rooms/${upperCode}/pass`)}
+                  onHostAction={(p) =>
+                    authedFetch(`/api/rooms/${upperCode}/host`, p)
+                  }
+                  onTick={() => authedFetch(`/api/rooms/${upperCode}/tick`)}
+                />
+              ))}
+
+            {activeTab === "upcoming" && (
+              <UpcomingPanel snapshot={snapshot} />
+            )}
+
+            {activeTab === "squads" && (
+              <SquadsPanel snapshot={snapshot} me={me} />
+            )}
+
+            {activeTab === "history" && (
+              <HistoryPanel
+                snapshot={snapshot}
+                me={me}
+                onHostAction={(p) =>
+                  authedFetch(`/api/rooms/${upperCode}/host`, p)
+                }
+              />
+            )}
+
+            {activeTab === "xi" && (
+              <PlayingXIPanel
+                snapshot={snapshot}
+                me={me}
+                onSubmitXI={(p) =>
+                  authedFetch(`/api/rooms/${upperCode}/playing-xi`, p)
+                }
+              />
+            )}
+
+            {activeTab === "leaderboard" && (
+              <LeaderboardPanel
+                snapshot={snapshot}
+                me={me}
+                onGenerateEvaluations={(roastLevel: RoastLevel) =>
+                  authedFetch(`/api/rooms/${upperCode}/evaluate`, {
+                    roastLevel,
+                  })
+                }
+              />
+            )}
+          </div>
+
+          {/* Desktop Persistent Live Chat */}
+          <aside className="hidden lg:block lg:col-span-4 sticky top-28 h-[calc(100vh-8.5rem)]">
+            <ChatPanel
+              snapshot={snapshot}
+              me={me}
+              onSendChat={(p) => authedFetch(`/api/rooms/${upperCode}/chat`, p)}
+              onDeleteMessage={
+                me.isHost
+                  ? (messageId) =>
+                      authedFetch(`/api/rooms/${upperCode}/host`, {
+                        action: "delete_chat",
+                        messageId,
+                      })
+                  : undefined
+              }
+            />
+          </aside>
+        </div>
+      </main>
+
+      {/* Mobile Slide-Over Chat Drawer */}
+      {mobileChatOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm lg:hidden flex flex-col justify-end">
+          <div className="h-[78vh] rounded-t-3xl bg-slate-950 border-t border-white/15 p-3 flex flex-col">
+            <div className="flex items-center justify-between pb-2 px-1">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Room Chat & GIFs
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileChatOpen(false);
+                  setReadChatCount(snapshot.chatMessages.length);
+                }}
+                className="rounded-full bg-white/10 p-1.5 text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0">
+              <ChatPanel
+                snapshot={snapshot}
+                me={me}
+                onSendChat={(p) =>
+                  authedFetch(`/api/rooms/${upperCode}/chat`, p)
+                }
+                onDeleteMessage={
+                  me.isHost
+                    ? (messageId) =>
+                        authedFetch(`/api/rooms/${upperCode}/host`, {
+                          action: "delete_chat",
+                          messageId,
+                        })
+                    : undefined
+                }
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
