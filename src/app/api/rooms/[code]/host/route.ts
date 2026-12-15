@@ -50,6 +50,10 @@ const hostActionSchema = z.discriminatedUnion("action", [
     roastLevel: z.enum(["friendly", "savage", "no_mercy"]),
   }),
   z.object({
+    action: z.literal("set_trade_cards"),
+    tradeCardsPerTeam: z.number().int().min(0).max(10),
+  }),
+  z.object({
     action: z.literal("toggle_entry_lock"),
     locked: z.boolean(),
   }),

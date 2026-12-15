@@ -30,6 +30,7 @@ import { SquadsPanel } from "@/components/room/squads-panel";
 import { PlayingXIPanel } from "@/components/room/playing-xi-panel";
 import { LeaderboardPanel } from "@/components/room/leaderboard-panel";
 import { UpcomingPanel } from "@/components/room/upcoming-panel";
+import { TradeComposerModal } from "@/components/room/trade-composer-modal";
 import { ROOM_THEMES } from "@/lib/constants";
 import {
   getStoredParticipantToken,
@@ -37,6 +38,7 @@ import {
 } from "@/lib/client-session";
 import { getSupabaseBrowser } from "@/lib/supabase/client";
 import type {
+  FranchiseCode,
   PublicRoomSnapshot,
   RoastLevel,
   RoomMember,
@@ -59,6 +61,11 @@ export function RoomShell({ code }: { code: string }) {
   const [readChatCount, setReadChatCount] = useState(0);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [themeDropdownOpen, setThemeDropdownOpen] = useState(false);
+  const [tradeModalOpts, setTradeModalOpts] = useState<{
+    targetFranchise?: FranchiseCode | null;
+    requestPlayerId?: string | null;
+    offerPlayerId?: string | null;
+  } | null>(null);
 
   const prevStatusRef = useRef<string | null>(null);
   const prevEvalCountRef = useRef<number>(0);
@@ -495,6 +502,11 @@ export function RoomShell({ code }: { code: string }) {
             >
               <MessageSquare className="h-4 w-4" />
               <span className="hidden xs:inline">Chat</span>
+              {(snapshot.trades ?? []).some((t) => t.status === "open") && (
+                <span className="rounded-full bg-amber-400 px-1.5 py-0 text-[9px] font-black text-slate-950">
+                  TRADE
+                </span>
+              )}
               {!mobileChatOpen &&
                 snapshot.chatMessages.length > readChatCount && (
                   <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-black text-white">
@@ -557,6 +569,7 @@ export function RoomShell({ code }: { code: string }) {
                     authedFetch(`/api/rooms/${upperCode}/host`, p)
                   }
                   onTick={() => authedFetch(`/api/rooms/${upperCode}/tick`)}
+                  onOpenTradeModal={(opts) => setTradeModalOpts(opts ?? {})}
                 />
               ))}
 
@@ -565,7 +578,11 @@ export function RoomShell({ code }: { code: string }) {
             )}
 
             {activeTab === "squads" && (
-              <SquadsPanel snapshot={snapshot} me={me} />
+              <SquadsPanel
+                snapshot={snapshot}
+                me={me}
+                onOpenTradeModal={(opts) => setTradeModalOpts(opts ?? {})}
+              />
             )}
 
             {activeTab === "history" && (
@@ -616,6 +633,10 @@ export function RoomShell({ code }: { code: string }) {
                       })
                   : undefined
               }
+              onOpenTradeModal={() => setTradeModalOpts({})}
+              onRespondTrade={(p) =>
+                authedFetch(`/api/rooms/${upperCode}/trade`, p)
+              }
             />
           </aside>
         </div>
@@ -656,10 +677,27 @@ export function RoomShell({ code }: { code: string }) {
                         })
                     : undefined
                 }
+                onOpenTradeModal={() => setTradeModalOpts({})}
+                onRespondTrade={(p) =>
+                  authedFetch(`/api/rooms/${upperCode}/trade`, p)
+                }
               />
             </div>
           </div>
         </div>
+      )}
+
+      {/* Trade Composer Modal */}
+      {tradeModalOpts !== null && (
+        <TradeComposerModal
+          snapshot={snapshot}
+          me={me}
+          initialTargetFranchise={tradeModalOpts.targetFranchise ?? null}
+          initialRequestPlayerId={tradeModalOpts.requestPlayerId ?? null}
+          initialOfferPlayerId={tradeModalOpts.offerPlayerId ?? null}
+          onClose={() => setTradeModalOpts(null)}
+          onProposeTrade={(p) => authedFetch(`/api/rooms/${upperCode}/trade`, p)}
+        />
       )}
     </div>
   );

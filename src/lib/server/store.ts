@@ -16,6 +16,7 @@ import type {
   RoomThemeId,
   SquadEntry,
   TeamEvaluation,
+  TradeProposal,
 } from "@/types/auction";
 import { ALL_BUILTIN_PLAYERS } from "@/data/players";
 import { getSupabaseAdmin, isSupabaseConfigured } from "@/lib/supabase/server";
@@ -43,6 +44,7 @@ export interface StoredRoomRecord {
   bids: BidRecord[];
   events: AuctionEvent[];
   squads: SquadEntry[];
+  trades: TradeProposal[];
   submissions: PlayingXISubmission[];
   evaluations: TeamEvaluation[];
   chatMessages: ChatMessage[];
@@ -57,6 +59,7 @@ interface GlobalStore {
   rooms: Map<string, StoredRoomRecord>;
   locks: Map<string, Promise<unknown>>;
   timers: Map<string, ReturnType<typeof setTimeout>>;
+  tradeTimers: Map<string, ReturnType<typeof setTimeout>>;
   syncedRooms: Set<string>;
   emitter: EventEmitter;
   loadedFromDisk: boolean;
@@ -72,6 +75,7 @@ function getStore(): GlobalStore {
       rooms: new Map(),
       locks: new Map(),
       timers: new Map(),
+      tradeTimers: new Map(),
       syncedRooms: new Set(),
       emitter,
       loadedFromDisk: false,
@@ -96,6 +100,13 @@ function loadDiskStore(target: Map<string, StoredRoomRecord>): void {
     const parsed = JSON.parse(raw) as Record<string, StoredRoomRecord>;
     for (const [code, record] of Object.entries(parsed)) {
       if (record?.room?.code) {
+        record.trades = record.trades ?? [];
+        record.settings.tradeCardsPerTeam =
+          record.settings.tradeCardsPerTeam ?? 3;
+        record.members = record.members.map((m) => ({
+          ...m,
+          tradeCardsUsed: m.tradeCardsUsed ?? 0,
+        }));
         target.set(code.toUpperCase(), record);
       }
     }
@@ -283,6 +294,34 @@ export function clearLotTimeout(code: string): void {
   }
 }
 
+export function scheduleTradeTimeout(
+  code: string,
+  delayMs: number,
+  callback: () => Promise<void>
+): void {
+  const store = getStore();
+  const upper = code.toUpperCase();
+  const existing = store.tradeTimers.get(upper);
+  if (existing) clearTimeout(existing);
+
+  const safeDelay = Math.max(100, delayMs);
+  const handle = setTimeout(() => {
+    store.tradeTimers.delete(upper);
+    callback().catch((err) => console.error("[Trade timeout callback]", err));
+  }, safeDelay);
+  store.tradeTimers.set(upper, handle);
+}
+
+export function clearTradeTimeout(code: string): void {
+  const store = getStore();
+  const upper = code.toUpperCase();
+  const existing = store.tradeTimers.get(upper);
+  if (existing) {
+    clearTimeout(existing);
+    store.tradeTimers.delete(upper);
+  }
+}
+
 export function toPublicSnapshot(record: StoredRoomRecord): PublicRoomSnapshot {
   // Never expose participantToken or hostToken in public snapshots
   const publicMembers: RoomMember[] = record.members.map((m) => ({
@@ -294,6 +333,7 @@ export function toPublicSnapshot(record: StoredRoomRecord): PublicRoomSnapshot {
     isKicked: m.isKicked,
     isConnected: m.isConnected,
     purseRemainingLakhs: m.purseRemainingLakhs,
+    tradeCardsUsed: m.tradeCardsUsed ?? 0,
     joinedAt: m.joinedAt,
     lastSeenAt: m.lastSeenAt,
   }));
@@ -331,6 +371,7 @@ export function toPublicSnapshot(record: StoredRoomRecord): PublicRoomSnapshot {
     bids: record.bids,
     events: record.events,
     squads: record.squads,
+    trades: record.trades ?? [],
     submissions: record.submissions,
     evaluations: record.evaluations,
     chatMessages: record.chatMessages,
@@ -366,6 +407,7 @@ async function hydrateRoomFromSupabase(
     { data: evalRows },
     { data: reportRows },
     { data: chatRows },
+    { data: tradeRows },
   ] = await Promise.all([
     admin.from("room_settings").select("*").eq("room_id", roomRow.id).maybeSingle(),
     admin.from("room_members").select("*").eq("room_id", roomRow.id),
@@ -379,6 +421,7 @@ async function hydrateRoomFromSupabase(
     admin.from("evaluations").select("*").eq("room_id", roomRow.id).order("rank", { ascending: true }),
     admin.from("ai_reports").select("*").eq("room_id", roomRow.id),
     admin.from("chat_messages").select("*").eq("room_id", roomRow.id).order("created_at", { ascending: true }).limit(300),
+    admin.from("room_trades").select("*").eq("room_id", roomRow.id).order("created_at", { ascending: false }).limit(100),
   ]);
 
   if (!settingsRow || !auctionRow) return null;
@@ -403,6 +446,7 @@ async function hydrateRoomFromSupabase(
     isKicked: m.is_kicked,
     isConnected: m.is_connected,
     purseRemainingLakhs: m.purse_remaining_lakhs,
+    tradeCardsUsed: m.trade_cards_used ?? 0,
     joinedAt: m.joined_at,
     lastSeenAt: m.last_seen_at,
   }));
@@ -433,6 +477,7 @@ async function hydrateRoomFromSupabase(
       auctionFormat: settingsRow.auction_format,
       enabledFranchises: settingsRow.enabled_franchises,
       roastLevel: settingsRow.roast_level,
+      tradeCardsPerTeam: settingsRow.trade_cards_per_team ?? 3,
     },
     members,
     auction: {
@@ -495,6 +540,23 @@ async function hydrateRoomFromSupabase(
       purchasePriceLakhs: s.purchase_price_lakhs,
       acquiredAt: s.acquired_at,
       isRetained: Boolean(s.is_retained),
+    })),
+    trades: (tradeRows ?? []).map((t) => ({
+      id: t.id,
+      proposerMemberId: t.proposer_member_id,
+      proposerFranchise: t.proposer_franchise,
+      targetFranchise: t.target_franchise ?? null,
+      offerPlayerIds: t.offer_player_ids ?? [],
+      offerCashLakhs: t.offer_cash_lakhs ?? 0,
+      requestPlayerIds: t.request_player_ids ?? [],
+      requestCashLakhs: t.request_cash_lakhs ?? 0,
+      note: t.note ?? null,
+      status: t.status,
+      acceptedByMemberId: t.accepted_by_member_id ?? null,
+      acceptedByFranchise: t.accepted_by_franchise ?? null,
+      createdAt: t.created_at,
+      expiresAt: t.expires_at,
+      resolvedAt: t.resolved_at ?? null,
     })),
     submissions: (xiRows ?? []).map((xi) => ({
       memberId: xi.member_id,
@@ -735,7 +797,7 @@ async function syncRoomToSupabase(
     syncedRooms.add(upper);
   }
 
-  await admin.from("room_settings").upsert({
+  const { error: settingsErr } = await admin.from("room_settings").upsert({
     room_id: record.room.id,
     season_pool: record.settings.seasonPool,
     starting_purse_lakhs: record.settings.startingPurseLakhs,
@@ -748,11 +810,30 @@ async function syncRoomToSupabase(
     auction_format: record.settings.auctionFormat,
     enabled_franchises: record.settings.enabledFranchises,
     roast_level: record.settings.roastLevel,
+    trade_cards_per_team: record.settings.tradeCardsPerTeam ?? 3,
     updated_at: record.room.updatedAt,
   });
+  if (settingsErr) {
+    // Fallback if migration 004 has not been applied to Supabase yet
+    await admin.from("room_settings").upsert({
+      room_id: record.room.id,
+      season_pool: record.settings.seasonPool,
+      starting_purse_lakhs: record.settings.startingPurseLakhs,
+      min_squad_size: record.settings.minSquadSize,
+      max_squad_size: record.settings.maxSquadSize,
+      max_overseas: record.settings.maxOverseas,
+      base_price_mode: record.settings.basePriceMode,
+      bid_increment_mode: record.settings.bidIncrementMode,
+      timer_duration_sec: record.settings.timerDurationSec,
+      auction_format: record.settings.auctionFormat,
+      enabled_franchises: record.settings.enabledFranchises,
+      roast_level: record.settings.roastLevel,
+      updated_at: record.room.updatedAt,
+    });
+  }
 
   if (record.members.length > 0) {
-    await admin.from("room_members").upsert(
+    const { error: membersErr } = await admin.from("room_members").upsert(
       record.members.map((m) => ({
         id: m.id,
         room_id: record.room.id,
@@ -764,10 +845,29 @@ async function syncRoomToSupabase(
         is_kicked: m.isKicked,
         is_connected: m.isConnected,
         purse_remaining_lakhs: m.purseRemainingLakhs,
+        trade_cards_used: m.tradeCardsUsed ?? 0,
         joined_at: m.joinedAt,
         last_seen_at: m.lastSeenAt,
       }))
     );
+    if (membersErr) {
+      await admin.from("room_members").upsert(
+        record.members.map((m) => ({
+          id: m.id,
+          room_id: record.room.id,
+          participant_token: m.participantToken,
+          display_name: m.displayName,
+          role: m.role,
+          franchise_code: m.franchiseCode,
+          is_host: m.isHost,
+          is_kicked: m.isKicked,
+          is_connected: m.isConnected,
+          purse_remaining_lakhs: m.purseRemainingLakhs,
+          joined_at: m.joinedAt,
+          last_seen_at: m.lastSeenAt,
+        }))
+      );
+    }
   }
 
   const { error: aucErr } = await admin.from("auctions").upsert(
@@ -850,6 +950,32 @@ async function syncRoomToSupabase(
       { onConflict: "room_id,player_id" }
     );
     if (squadUpsertErr) console.error("[supabase sync team_squads upsert]", squadUpsertErr);
+  }
+
+  if (record.trades && record.trades.length > 0) {
+    const { error: tradeErr } = await admin.from("room_trades").upsert(
+      record.trades.slice(0, 100).map((t) => ({
+        id: t.id,
+        room_id: record.room.id,
+        proposer_member_id: t.proposerMemberId,
+        proposer_franchise: t.proposerFranchise,
+        target_franchise: t.targetFranchise,
+        offer_player_ids: t.offerPlayerIds,
+        offer_cash_lakhs: t.offerCashLakhs,
+        request_player_ids: t.requestPlayerIds,
+        request_cash_lakhs: t.requestCashLakhs,
+        note: t.note,
+        status: t.status,
+        accepted_by_member_id: t.acceptedByMemberId,
+        accepted_by_franchise: t.acceptedByFranchise,
+        created_at: t.createdAt,
+        expires_at: t.expiresAt,
+        resolved_at: t.resolvedAt,
+      }))
+    );
+    if (tradeErr) {
+      console.error("[supabase sync room_trades]", tradeErr);
+    }
   }
 
   if (record.chatMessages.length > 0) {

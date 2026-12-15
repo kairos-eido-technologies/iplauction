@@ -143,6 +143,7 @@ export interface RoomSettings {
   auctionFormat: AuctionFormat;
   enabledFranchises: FranchiseCode[];
   roastLevel: RoastLevel;
+  tradeCardsPerTeam: number;
 }
 
 export interface RoomMember {
@@ -154,6 +155,7 @@ export interface RoomMember {
   isKicked: boolean;
   isConnected: boolean;
   purseRemainingLakhs: number;
+  tradeCardsUsed: number;
   joinedAt: string;
   lastSeenAt: string;
 }
@@ -220,7 +222,11 @@ export interface AuctionEvent {
     | "auction_completed"
     | "member_removed"
     | "xi_submitted"
-    | "evaluations_generated";
+    | "evaluations_generated"
+    | "trade_proposed"
+    | "trade_accepted"
+    | "trade_expired"
+    | "trade_cards_updated";
   actorMemberId: string | null;
   franchiseCode: FranchiseCode | null;
   playerId: string | null;
@@ -284,6 +290,31 @@ export interface TeamEvaluation {
   roastLevel: RoastLevel;
 }
 
+export type TradeStatus =
+  | "open"
+  | "accepted"
+  | "declined"
+  | "cancelled"
+  | "expired";
+
+export interface TradeProposal {
+  id: string;
+  proposerMemberId: string;
+  proposerFranchise: FranchiseCode;
+  targetFranchise: FranchiseCode | null;
+  offerPlayerIds: string[];
+  offerCashLakhs: number;
+  requestPlayerIds: string[];
+  requestCashLakhs: number;
+  note: string | null;
+  status: TradeStatus;
+  acceptedByMemberId: string | null;
+  acceptedByFranchise: FranchiseCode | null;
+  createdAt: string;
+  expiresAt: string;
+  resolvedAt: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   memberId: string | null;
@@ -314,6 +345,7 @@ export interface PublicRoomSnapshot {
   bids: BidRecord[];
   events: AuctionEvent[];
   squads: SquadEntry[];
+  trades: TradeProposal[];
   submissions: PlayingXISubmission[];
   evaluations: TeamEvaluation[];
   chatMessages: ChatMessage[];

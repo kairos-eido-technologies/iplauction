@@ -289,6 +289,12 @@ export function WaitingLobby({
                     Max {snapshot.settings.maxOverseas} Overseas
                   </div>
                 </div>
+                <div className="rounded-xl bg-slate-950/60 p-3 border border-white/10 col-span-2">
+                  <div className="text-slate-400">Trade Cards per Team</div>
+                  <div className="mt-0.5 font-bold text-amber-300">
+                    {snapshot.settings.tradeCardsPerTeam ?? 3} Cards (3m Pinned Chat Trades — Bought &amp; Retained)
+                  </div>
+                </div>
               </div>
 
               {me.isHost ? (
@@ -340,6 +346,34 @@ export function WaitingLobby({
                       <option value="fixed_50l">Fixed ₹50 Lakh</option>
                       <option value="fixed_100l">Fixed ₹1 Crore</option>
                     </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      Trade Cards per Team ({snapshot.settings.tradeCardsPerTeam ?? 3})
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[0, 3, 4, 5].map((cnt) => (
+                        <Button
+                          key={cnt}
+                          type="button"
+                          size="sm"
+                          variant={
+                            (snapshot.settings.tradeCardsPerTeam ?? 3) === cnt
+                              ? "default"
+                              : "outline"
+                          }
+                          onClick={() =>
+                            runAction({
+                              action: "set_trade_cards",
+                              tradeCardsPerTeam: cnt,
+                            })
+                          }
+                        >
+                          {cnt === 0 ? "Off" : `${cnt} Cards`}
+                        </Button>
+                      ))}
+                    </div>
                   </div>
 
                   <div>

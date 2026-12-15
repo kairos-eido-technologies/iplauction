@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import confetti from "canvas-confetti";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   FastForward,
   Gavel,
   Hand,
@@ -16,6 +17,7 @@ import {
   RotateCcw,
   SkipForward,
   Square,
+  Ticket,
   Timer,
   Undo2,
   Users,
@@ -35,6 +37,7 @@ import {
 } from "@/lib/format";
 import type {
   BidIncrementMode,
+  FranchiseCode,
   PublicRoomSnapshot,
   RoomMember,
 } from "@/types/auction";
@@ -47,6 +50,11 @@ interface LiveAuctionStageProps {
   onPass: () => Promise<void>;
   onHostAction: (payload: Record<string, unknown>) => Promise<void>;
   onTick: () => Promise<void>;
+  onOpenTradeModal?: (opts?: {
+    targetFranchise?: FranchiseCode | null;
+    requestPlayerId?: string | null;
+    offerPlayerId?: string | null;
+  }) => void;
 }
 
 export function LiveAuctionStage({
@@ -57,6 +65,7 @@ export function LiveAuctionStage({
   onPass,
   onHostAction,
   onTick,
+  onOpenTradeModal,
 }: LiveAuctionStageProps) {
   const theme = ROOM_THEMES[snapshot.room.themeId];
   const playersMap = useMemo(
@@ -250,6 +259,13 @@ export function LiveAuctionStage({
     0,
     snapshot.settings.maxSquadSize - mySquad.length
   );
+  const myReservedTradeCashLakhs = (snapshot.trades ?? [])
+    .filter((t) => t.status === "open" && t.proposerMemberId === me.id)
+    .reduce((sum, t) => sum + (t.offerCashLakhs ?? 0), 0);
+  const myFreePurseLakhs = Math.max(
+    0,
+    me.purseRemainingLakhs - myReservedTradeCashLakhs
+  );
 
   const hasHighestBid = Boolean(displayBidderId);
   const nextValidBidLakhs = currentLot
@@ -285,8 +301,11 @@ export function LiveAuctionStage({
     myOverseasCount >= snapshot.settings.maxOverseas
   ) {
     bidDisabledReason = `Overseas Limit (${myOverseasCount}/${snapshot.settings.maxOverseas})`;
-  } else if (me.purseRemainingLakhs < nextValidBidLakhs) {
-    bidDisabledReason = `Insufficient Purse (${formatCurrencyLakhs(me.purseRemainingLakhs)})`;
+  } else if (myFreePurseLakhs < nextValidBidLakhs) {
+    bidDisabledReason =
+      myReservedTradeCashLakhs > 0
+        ? `Free Purse ${formatCurrencyLakhs(myFreePurseLakhs)} (${formatCurrencyLakhs(myReservedTradeCashLakhs)} in Trade)`
+        : `Insufficient Purse (${formatCurrencyLakhs(me.purseRemainingLakhs)})`;
   }
 
   const highestBidderMember = displayBidderId
@@ -939,6 +958,27 @@ export function LiveAuctionStage({
               </button>
 
               <span className="ml-auto text-slate-400 font-semibold">
+                Trade Cards:
+              </span>
+              <select
+                value={snapshot.settings.tradeCardsPerTeam ?? 3}
+                disabled={hostBusy}
+                onChange={(e) =>
+                  runHost({
+                    action: "set_trade_cards",
+                    tradeCardsPerTeam: Number(e.target.value),
+                  })
+                }
+                className="rounded-lg border border-white/15 bg-slate-900 px-2 py-1 text-xs text-emerald-300"
+              >
+                {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                  <option key={n} value={n}>
+                    {n === 0 ? "0 (Off)" : `${n} Cards`}
+                  </option>
+                ))}
+              </select>
+
+              <span className="text-slate-400 font-semibold">
                 Increment:
               </span>
               <select
@@ -988,11 +1028,31 @@ export function LiveAuctionStage({
       {/* Live All-Franchises Purses & Squads Strip */}
       <Card className="bg-slate-900/75 border-white/10">
         <CardContent className="p-4 space-y-2.5">
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="flex items-center gap-2 font-bold uppercase tracking-wider text-slate-300">
               <Users className="h-4 w-4 text-emerald-400" />
-              All Franchises — Remaining Purse & Squads (Tap to inspect)
+              All Franchises — Remaining Purse, Squad Prices &amp; Trade Cards
             </span>
+            {onOpenTradeModal &&
+              me.role === "player" &&
+              (snapshot.settings.tradeCardsPerTeam ?? 3) > 0 &&
+              (snapshot.room.status === "in_progress" ||
+                snapshot.room.status === "paused") && (
+                <button
+                  type="button"
+                  onClick={() => onOpenTradeModal()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-400/15 px-2.5 py-1 text-[11px] font-bold text-amber-300 hover:bg-amber-400/25 cursor-pointer"
+                >
+                  <ArrowLeftRight className="h-3 w-3" />
+                  Pin Trade in Chat (
+                  {Math.max(
+                    0,
+                    (snapshot.settings.tradeCardsPerTeam ?? 3) -
+                      (me.tradeCardsUsed ?? 0)
+                  )}
+                  /{snapshot.settings.tradeCardsPerTeam ?? 3})
+                </button>
+              )}
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
             {snapshot.members
@@ -1002,6 +1062,8 @@ export function LiveAuctionStage({
                 const osCount = sq.filter(
                   (s) => playersMap.get(s.playerId)?.isOverseas
                 ).length;
+                const cardLimit = snapshot.settings.tradeCardsPerTeam ?? 3;
+                const cardsLeft = Math.max(0, cardLimit - (owner.tradeCardsUsed ?? 0));
                 const isSquadFull = sq.length >= snapshot.settings.maxSquadSize;
                 const isOsFull = osCount >= snapshot.settings.maxOverseas;
                 const isLowPurse = owner.purseRemainingLakhs < 30;
@@ -1047,6 +1109,13 @@ export function LiveAuctionStage({
                         OS {osCount}/{snapshot.settings.maxOverseas}
                       </span>
                     </div>
+                    <div className="flex items-center justify-between text-[10px] text-amber-300/90 font-semibold">
+                      <span className="inline-flex items-center gap-1">
+                        <Ticket className="h-2.5 w-2.5" />
+                        {cardsLeft}/{cardLimit} Cards
+                      </span>
+                      <span className="text-slate-400">Tap squad</span>
+                    </div>
                     {(isSquadFull || isOsFull || isLowPurse) && (
                       <div className="text-[9px] font-extrabold uppercase tracking-wider text-rose-300">
                         {isSquadFull
@@ -1068,26 +1137,64 @@ export function LiveAuctionStage({
         const owner = snapshot.members.find((m) => m.id === inspectingMemberId);
         if (!owner || !owner.franchiseCode) return null;
         const list = snapshot.squads.filter((s) => s.memberId === owner.id);
+        const spentLakhs = list.reduce((acc, s) => acc + s.purchasePriceLakhs, 0);
+        const cardLimit = snapshot.settings.tradeCardsPerTeam ?? 3;
+        const ownerCardsLeft = Math.max(0, cardLimit - (owner.tradeCardsUsed ?? 0));
+        const myCardsLeft = Math.max(0, cardLimit - (me.tradeCardsUsed ?? 0));
+        const canTradeWithOwner =
+          Boolean(onOpenTradeModal) &&
+          me.role === "player" &&
+          cardLimit > 0 &&
+          myCardsLeft > 0 &&
+          (snapshot.room.status === "in_progress" ||
+            snapshot.room.status === "paused") &&
+          (owner.id === me.id || ownerCardsLeft > 0);
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
             <div className="w-full max-w-2xl rounded-2xl border border-white/15 bg-slate-950 p-5 shadow-2xl max-h-[82vh] flex flex-col">
-              <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
                 <div className="flex items-center gap-3">
                   <FranchiseBadge code={owner.franchiseCode} size="md" showName />
                   <div className="text-xs text-slate-400">
                     Owner: <strong className="text-white">{owner.displayName}</strong> • Remaining{" "}
                     <strong className="text-emerald-400">
                       {formatCurrencyLakhs(owner.purseRemainingLakhs)}
+                    </strong>{" "}
+                    • Spent{" "}
+                    <strong className="text-amber-300">
+                      {formatCurrencyLakhs(spentLakhs)}
+                    </strong>{" "}
+                    • Cards{" "}
+                    <strong className="text-amber-300">
+                      {ownerCardsLeft}/{cardLimit}
                     </strong>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setInspectingMemberId(null)}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
-                >
-                  <X className="h-5 w-5" />
-                </button>
+                <div className="flex items-center gap-2">
+                  {canTradeWithOwner && owner.id !== me.id && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => {
+                        setInspectingMemberId(null);
+                        onOpenTradeModal?.({
+                          targetFranchise: owner.franchiseCode!,
+                        });
+                      }}
+                      className="gap-1.5"
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5" />
+                      Propose Trade
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setInspectingMemberId(null)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
               </div>
               <div className="mt-3 overflow-y-auto grid gap-2 sm:grid-cols-2">
                 {list.length === 0 ? (
@@ -1120,8 +1227,29 @@ export function LiveAuctionStage({
                             {p.name}
                           </div>
                         </div>
-                        <div className="font-black text-amber-400 shrink-0">
-                          {formatCurrencyLakhs(item.purchasePriceLakhs)}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-black text-amber-400">
+                            {formatCurrencyLakhs(item.purchasePriceLakhs)}
+                          </span>
+                          {canTradeWithOwner && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInspectingMemberId(null);
+                                onOpenTradeModal?.(
+                                  owner.id === me.id
+                                    ? { offerPlayerId: p.id }
+                                    : {
+                                        targetFranchise: owner.franchiseCode!,
+                                        requestPlayerId: p.id,
+                                      }
+                                );
+                              }}
+                              className="rounded-md border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 hover:bg-amber-400/20 cursor-pointer"
+                            >
+                              {owner.id === me.id ? "Trade" : "Offer"}
+                            </button>
+                          )}
                         </div>
                       </div>
                     );

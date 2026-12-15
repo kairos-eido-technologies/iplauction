@@ -10,6 +10,7 @@ import type {
   RoastLevel,
   RoomSettings,
   RoomThemeId,
+  TradeProposal,
 } from "@/types/auction";
 import {
   ALL_BUILTIN_PLAYERS,
@@ -21,9 +22,11 @@ import { computeNextValidBidLakhs, formatCurrencyLakhs } from "@/lib/format";
 import { parsePlayersCsv } from "@/lib/csv-import";
 import {
   clearLotTimeout,
+  clearTradeTimeout,
   getRoomRecord,
   saveRoomRecord,
   scheduleLotTimeout,
+  scheduleTradeTimeout,
   toPublicSnapshot,
   withRoomLock,
   type StoredMember,
@@ -140,6 +143,115 @@ function pushSystemChat(
 }
 
 const AUTO_ADVANCE_DELAY_MS = 3500;
+export const TRADE_WINDOW_MS = 180_000; // 3 minutes for pinned chat trades
+
+function getMemberOpenTradeReservedCashLakhs(
+  record: StoredRoomRecord,
+  memberId: string,
+  excludeTradeId?: string
+): number {
+  return (record.trades ?? [])
+    .filter(
+      (t) =>
+        t.status === "open" &&
+        t.proposerMemberId === memberId &&
+        t.id !== excludeTradeId
+    )
+    .reduce((sum, t) => sum + (t.offerCashLakhs ?? 0), 0);
+}
+
+function getMemberLockedTradePlayerIds(
+  record: StoredRoomRecord,
+  memberId: string,
+  excludeTradeId?: string
+): Set<string> {
+  const locked = new Set<string>();
+  for (const t of record.trades ?? []) {
+    if (
+      t.status === "open" &&
+      t.proposerMemberId === memberId &&
+      t.id !== excludeTradeId
+    ) {
+      for (const pid of t.offerPlayerIds) locked.add(pid);
+    }
+  }
+  return locked;
+}
+
+function describeTradeSide(
+  playerIds: string[],
+  cashLakhs: number,
+  playerMap: Map<string, Player>
+): string {
+  const parts: string[] = [];
+  if (playerIds.length > 0) {
+    parts.push(playerIds.map((id) => playerMap.get(id)?.name ?? id).join(", "));
+  }
+  if (cashLakhs > 0) {
+    parts.push(formatCurrencyLakhs(cashLakhs));
+  }
+  return parts.length > 0 ? parts.join(" + ") : "Nothing";
+}
+
+function expireTradesIfNeeded(record: StoredRoomRecord): boolean {
+  const trades = record.trades ?? [];
+  if (trades.length === 0) return false;
+  const nowMs = Date.now();
+  const playerMap = buildPlayersMap(record);
+  let changed = false;
+
+  for (const trade of trades) {
+    if (trade.status === "open" && nowMs >= new Date(trade.expiresAt).getTime()) {
+      trade.status = "expired";
+      trade.resolvedAt = nowIso();
+      changed = true;
+      const offerSummary = describeTradeSide(
+        trade.offerPlayerIds,
+        trade.offerCashLakhs,
+        playerMap
+      );
+      pushEvent(record, {
+        eventType: "trade_expired",
+        actorMemberId: trade.proposerMemberId,
+        franchiseCode: trade.proposerFranchise,
+        playerId: trade.offerPlayerIds[0] ?? null,
+        amountLakhs: trade.offerCashLakhs || trade.requestCashLakhs || null,
+        summary: `3m trade offer by ${trade.proposerFranchise} (${offerSummary}) expired and returned`,
+      });
+      pushSystemChat(
+        record,
+        `Trade expired (3:00): ${trade.proposerFranchise}'s offer (${offerSummary}) went unaccepted and returned cleanly back to ${trade.proposerFranchise}.`,
+        trade.proposerFranchise
+      );
+    }
+  }
+
+  return changed;
+}
+
+function scheduleNextTradeExpiry(record: StoredRoomRecord): void {
+  const openTrades = (record.trades ?? []).filter((t) => t.status === "open");
+  if (openTrades.length === 0) {
+    clearTradeTimeout(record.room.code);
+    return;
+  }
+  const earliestMs = Math.min(
+    ...openTrades.map((t) => new Date(t.expiresAt).getTime())
+  );
+  const delayMs = Math.max(150, earliestMs - Date.now() + 50);
+  const code = record.room.code;
+  scheduleTradeTimeout(code, delayMs, async () => {
+    await withRoomLock(code, async () => {
+      const latest = await getRoomRecord(code);
+      if (!latest) return;
+      const expired = expireTradesIfNeeded(latest);
+      if (expired) {
+        await saveRoomRecord(latest, "full");
+        scheduleNextTradeExpiry(latest);
+      }
+    });
+  });
+}
 
 function pickNextRandomLotIndexInCurrentSet(record: StoredRoomRecord): number {
   const pending = record.lots
@@ -455,8 +567,17 @@ export async function createRoom(input: {
     isKicked: false,
     isConnected: true,
     purseRemainingLakhs: input.settings.startingPurseLakhs,
+    tradeCardsUsed: 0,
     joinedAt: nowIso(),
     lastSeenAt: nowIso(),
+  };
+
+  const normalizedSettings: RoomSettings = {
+    ...input.settings,
+    tradeCardsPerTeam: Math.max(
+      0,
+      Math.min(10, Math.round(input.settings.tradeCardsPerTeam ?? 3))
+    ),
   };
 
   const record: StoredRoomRecord = {
@@ -471,7 +592,7 @@ export async function createRoom(input: {
       createdAt: nowIso(),
       updatedAt: nowIso(),
     },
-    settings: input.settings,
+    settings: normalizedSettings,
     members: [hostMember],
     auction: {
       currentLotIndex: 0,
@@ -480,7 +601,7 @@ export async function createRoom(input: {
       currentBidLakhs: 0,
       highestBidderMemberId: null,
       highestBidderFranchise: null,
-      timerDurationSec: input.settings.timerDurationSec,
+      timerDurationSec: normalizedSettings.timerDurationSec,
       timerEndsAt: null,
       pausedRemainingMs: null,
       autoAdvanceAt: null,
@@ -492,6 +613,7 @@ export async function createRoom(input: {
     bids: [],
     events: [],
     squads: [],
+    trades: [],
     submissions: [],
     evaluations: [],
     chatMessages: [],
@@ -544,8 +666,9 @@ export async function getRoomSnapshot(
     }
 
     const settled = settleLotIfExpired(record);
-    if (settled) {
-      await saveRoomRecord(record);
+    const tradeExpired = expireTradesIfNeeded(record);
+    if (settled || tradeExpired) {
+      await saveRoomRecord(record, tradeExpired ? "full" : "lot");
     }
 
     const meStored = participantToken
@@ -688,6 +811,7 @@ export async function joinOrUpdateMember(input: {
       isKicked: false,
       isConnected: true,
       purseRemainingLakhs: record.settings.startingPurseLakhs,
+      tradeCardsUsed: 0,
       joinedAt: nowIso(),
       lastSeenAt: nowIso(),
     };
@@ -734,8 +858,9 @@ export async function placeBid(input: {
     if (!record) throw new Error("Room not found");
 
     const settled = settleLotIfExpired(record);
+    const tradeExpired = expireTradesIfNeeded(record);
     if (settled) {
-      await saveRoomRecord(record);
+      await saveRoomRecord(record, tradeExpired ? "full" : "lot");
       throw new Error("Bidding timer just expired for this player.");
     }
 
@@ -797,9 +922,13 @@ export async function placeBid(input: {
       record.settings.bidIncrementMode
     );
 
-    if (member.purseRemainingLakhs < nextBid) {
+    const reservedTradeCash = getMemberOpenTradeReservedCashLakhs(record, member.id);
+    const availablePurse = member.purseRemainingLakhs - reservedTradeCash;
+    if (availablePurse < nextBid) {
       throw new Error(
-        `Insufficient purse (${formatCurrencyLakhs(member.purseRemainingLakhs)} left).`
+        reservedTradeCash > 0
+          ? `Insufficient free purse (${formatCurrencyLakhs(availablePurse)} available; ${formatCurrencyLakhs(reservedTradeCash)} locked in pinned trade).`
+          : `Insufficient purse (${formatCurrencyLakhs(member.purseRemainingLakhs)} left).`
       );
     }
 
@@ -841,7 +970,7 @@ export async function placeBid(input: {
     );
 
     scheduleAutoSettleIfActive(record);
-    await saveRoomRecord(record, "bid");
+    await saveRoomRecord(record, tradeExpired ? "full" : "bid");
 
     return {
       snapshot: toPublicSnapshot(record),
@@ -934,7 +1063,7 @@ export async function passCurrentLot(input: {
       }
     }
 
-    await saveRoomRecord(record, "lot");
+    await saveRoomRecord(record, "full");
     return toPublicSnapshot(record);
   });
 }
@@ -953,6 +1082,7 @@ export type HostActionPayload =
   | { action: "set_increment"; bidIncrementMode: BidIncrementMode }
   | { action: "set_theme"; themeId: RoomThemeId }
   | { action: "set_roast_level"; roastLevel: RoastLevel }
+  | { action: "set_trade_cards"; tradeCardsPerTeam: number }
   | { action: "toggle_entry_lock"; locked: boolean }
   | { action: "close_room" }
   | { action: "kick_member"; memberId: string }
@@ -975,8 +1105,9 @@ export async function executeHostAction(
       throw new Error("Only the room host can perform this action.");
     }
 
-    // Settle any expired timer before evaluating host control
+    // Settle any expired lot or 3-minute trade timers before evaluating host control
     settleLotIfExpired(record);
+    expireTradesIfNeeded(record);
 
     switch (payload.action) {
       case "start_auction": {
@@ -1360,6 +1491,28 @@ export async function executeHostAction(
         break;
       }
 
+      case "set_trade_cards": {
+        const nextCards = Math.max(
+          0,
+          Math.min(10, Math.round(payload.tradeCardsPerTeam))
+        );
+        record.settings.tradeCardsPerTeam = nextCards;
+        record.auction.version += 1;
+        pushEvent(record, {
+          eventType: "trade_cards_updated",
+          actorMemberId: actor.id,
+          franchiseCode: actor.franchiseCode,
+          playerId: null,
+          amountLakhs: nextCards,
+          summary: `Host updated Trade Cards per franchise to ${nextCards}`,
+        });
+        pushSystemChat(
+          record,
+          `Host dynamically set Trade Cards to ${nextCards} per franchise.`
+        );
+        break;
+      }
+
       case "toggle_entry_lock": {
         record.room.isEntryLocked = payload.locked;
         pushSystemChat(
@@ -1385,6 +1538,12 @@ export async function executeHostAction(
         if (target.isHost) throw new Error("Cannot remove the host.");
         target.isKicked = true;
         target.isConnected = false;
+        for (const t of record.trades ?? []) {
+          if (t.status === "open" && t.proposerMemberId === target.id) {
+            t.status = "cancelled";
+            t.resolvedAt = nowIso();
+          }
+        }
         const freedFranchise = target.franchiseCode;
         // Only free franchise if they haven't bought players yet
         if (!record.squads.some((s) => s.memberId === target.id)) {
@@ -1450,7 +1609,7 @@ export async function executeHostAction(
       }
     }
 
-    await saveRoomRecord(record, "lot");
+    await saveRoomRecord(record, "full");
     return toPublicSnapshot(record);
   });
 }
@@ -1713,7 +1872,474 @@ export async function generateRoomEvaluations(input: {
       `FINAL VERDICT IS IN! The AI Cricket Analyst has ranked all squads (${roastLevel.replace("_", " ")} mode).`
     );
 
-    await saveRoomRecord(record, "lot");
+    await saveRoomRecord(record, "full");
+    return toPublicSnapshot(record);
+  });
+}
+
+export async function proposeTrade(input: {
+  code: string;
+  participantToken: string;
+  targetFranchise?: FranchiseCode | null;
+  offerPlayerIds: string[];
+  offerCashLakhs: number;
+  requestPlayerIds: string[];
+  requestCashLakhs: number;
+  note?: string | null;
+}): Promise<{ snapshot: PublicRoomSnapshot; trade: TradeProposal }> {
+  return withRoomLock(input.code, async () => {
+    const record = await getRoomRecord(input.code);
+    if (!record) throw new Error("Room not found");
+
+    settleLotIfExpired(record);
+    expireTradesIfNeeded(record);
+
+    if (record.room.status !== "in_progress" && record.room.status !== "paused") {
+      throw new Error("Trades can only be posted while the auction is live or paused.");
+    }
+
+    const member = record.members.find(
+      (m) => m.participantToken === input.participantToken && !m.isKicked
+    );
+    if (!member || member.role !== "player" || !member.franchiseCode) {
+      throw new Error("Only franchise owners can propose trades.");
+    }
+
+    const cardLimit = record.settings.tradeCardsPerTeam ?? 3;
+    const cardsUsed = member.tradeCardsUsed ?? 0;
+    const cardsLeft = Math.max(0, cardLimit - cardsUsed);
+    const activeOpenByMe = (record.trades ?? []).filter(
+      (t) => t.status === "open" && t.proposerMemberId === member.id
+    ).length;
+    if (cardsLeft - activeOpenByMe <= 0) {
+      throw new Error(
+        cardsLeft <= 0
+          ? `No Trade Cards remaining (0/${cardLimit}).`
+          : `All ${cardsLeft} remaining Trade Card(s) are already attached to active pinned trades.`
+      );
+    }
+
+    const offerPlayerIds = Array.from(new Set(input.offerPlayerIds.filter(Boolean)));
+    const requestPlayerIds = Array.from(new Set(input.requestPlayerIds.filter(Boolean)));
+    const offerCashLakhs = Math.max(0, Math.round(input.offerCashLakhs || 0));
+    const requestCashLakhs = Math.max(0, Math.round(input.requestCashLakhs || 0));
+
+    if (offerPlayerIds.length === 0 && offerCashLakhs === 0) {
+      throw new Error("Offer at least one player or cash amount.");
+    }
+    if (requestPlayerIds.length === 0 && requestCashLakhs === 0) {
+      throw new Error("Specify requested player(s) or an asking cash amount.");
+    }
+
+    let resolvedTargetFranchise: FranchiseCode | null = input.targetFranchise ?? null;
+    if (resolvedTargetFranchise && resolvedTargetFranchise === member.franchiseCode) {
+      throw new Error("You cannot trade with your own franchise.");
+    }
+
+    const playerMap = buildPlayersMap(record);
+    const mySquad = record.squads.filter((s) => s.memberId === member.id);
+    const mySquadPlayerSet = new Set(mySquad.map((s) => s.playerId));
+    const lockedByMe = getMemberLockedTradePlayerIds(record, member.id);
+
+    for (const pid of offerPlayerIds) {
+      if (!mySquadPlayerSet.has(pid)) {
+        throw new Error(`You do not own ${playerMap.get(pid)?.name ?? pid}.`);
+      }
+      if (lockedByMe.has(pid)) {
+        throw new Error(
+          `${playerMap.get(pid)?.name ?? pid} is already locked in another pinned 3-minute trade.`
+        );
+      }
+    }
+
+    // Ensure requested players belong to the target franchise (auto-resolve target if single owner)
+    if (requestPlayerIds.length > 0) {
+      for (const pid of requestPlayerIds) {
+        const ownerSquad = record.squads.find((s) => s.playerId === pid);
+        if (!ownerSquad) {
+          throw new Error(`Requested player ${playerMap.get(pid)?.name ?? pid} is not owned by any team.`);
+        }
+        if (ownerSquad.memberId === member.id) {
+          throw new Error(`You already own ${playerMap.get(pid)?.name ?? pid}.`);
+        }
+        if (!resolvedTargetFranchise) {
+          resolvedTargetFranchise = ownerSquad.franchiseCode;
+        } else if (ownerSquad.franchiseCode !== resolvedTargetFranchise) {
+          throw new Error("All requested players must belong to the same target franchise.");
+        }
+      }
+    }
+
+    if (resolvedTargetFranchise) {
+      const targetOwner = record.members.find(
+        (m) =>
+          !m.isKicked &&
+          m.role === "player" &&
+          m.franchiseCode === resolvedTargetFranchise
+      );
+      if (!targetOwner) {
+        throw new Error(`${resolvedTargetFranchise} does not have an active owner.`);
+      }
+    }
+
+    // Check cash availability (respecting active live highest bid & open trade reserves)
+    const alreadyReserved = getMemberOpenTradeReservedCashLakhs(record, member.id);
+    const activeBidHold =
+      record.auction.lotStatus === "bidding" &&
+      record.auction.highestBidderMemberId === member.id
+        ? record.auction.currentBidLakhs
+        : 0;
+    const freeCash = member.purseRemainingLakhs - alreadyReserved - activeBidHold;
+    if (offerCashLakhs > freeCash) {
+      throw new Error(
+        `Insufficient free purse to escrow ${formatCurrencyLakhs(offerCashLakhs)} (${formatCurrencyLakhs(Math.max(0, freeCash))} available).`
+      );
+    }
+
+    const cleanNote = input.note ? input.note.trim().slice(0, 120) : null;
+    const createdAt = nowIso();
+    const expiresAt = new Date(Date.now() + TRADE_WINDOW_MS).toISOString();
+
+    const trade: TradeProposal = {
+      id: uid(),
+      proposerMemberId: member.id,
+      proposerFranchise: member.franchiseCode,
+      targetFranchise: resolvedTargetFranchise,
+      offerPlayerIds,
+      offerCashLakhs,
+      requestPlayerIds,
+      requestCashLakhs,
+      note: cleanNote || null,
+      status: "open",
+      acceptedByMemberId: null,
+      acceptedByFranchise: null,
+      createdAt,
+      expiresAt,
+      resolvedAt: null,
+    };
+
+    record.trades = [trade, ...(record.trades ?? [])].slice(0, 100);
+    record.auction.version += 1;
+
+    const giveText = describeTradeSide(offerPlayerIds, offerCashLakhs, playerMap);
+    const wantText = describeTradeSide(requestPlayerIds, requestCashLakhs, playerMap);
+    const targetLabel = resolvedTargetFranchise ?? "ANY TEAM";
+
+    pushEvent(record, {
+      eventType: "trade_proposed",
+      actorMemberId: member.id,
+      franchiseCode: member.franchiseCode,
+      playerId: offerPlayerIds[0] ?? requestPlayerIds[0] ?? null,
+      amountLakhs: offerCashLakhs || requestCashLakhs || null,
+      summary: `${member.franchiseCode} pinned 3m trade (${targetLabel}): Gives ${giveText} for ${wantText}`,
+    });
+    pushSystemChat(
+      record,
+      `📌 PINNED TRADE (3:00): ${member.franchiseCode} offers [${giveText}] for [${wantText}] (${resolvedTargetFranchise ? `to ${resolvedTargetFranchise}` : "Open to ANY team"}) — Click Accept in pinned chat!`,
+      member.franchiseCode
+    );
+
+    scheduleNextTradeExpiry(record);
+    await saveRoomRecord(record, "full");
+    return { snapshot: toPublicSnapshot(record), trade };
+  });
+}
+
+export async function respondToTrade(input: {
+  code: string;
+  participantToken: string;
+  tradeId: string;
+  decision: "accept" | "decline" | "cancel";
+}): Promise<PublicRoomSnapshot> {
+  return withRoomLock(input.code, async () => {
+    const record = await getRoomRecord(input.code);
+    if (!record) throw new Error("Room not found");
+
+    settleLotIfExpired(record);
+    const anyExpired = expireTradesIfNeeded(record);
+
+    const trade = (record.trades ?? []).find((t) => t.id === input.tradeId);
+    if (!trade) throw new Error("Trade offer not found.");
+
+    if (trade.status === "expired") {
+      if (anyExpired) await saveRoomRecord(record, "full");
+      throw new Error("This 3-minute trade offer expired and returned to the owner.");
+    }
+    if (trade.status !== "open") {
+      throw new Error(`Trade is already ${trade.status}.`);
+    }
+
+    const actor = record.members.find(
+      (m) => m.participantToken === input.participantToken && !m.isKicked
+    );
+    if (!actor || actor.role !== "player" || !actor.franchiseCode) {
+      throw new Error("Only active franchise owners can respond to trades.");
+    }
+
+    const playerMap = buildPlayersMap(record);
+
+    if (input.decision === "cancel") {
+      if (trade.proposerMemberId !== actor.id && !actor.isHost) {
+        throw new Error("Only the proposer can cancel this trade offer.");
+      }
+      trade.status = "cancelled";
+      trade.resolvedAt = nowIso();
+      record.auction.version += 1;
+      pushSystemChat(
+        record,
+        `Trade cancelled: ${trade.proposerFranchise}'s offer (${describeTradeSide(trade.offerPlayerIds, trade.offerCashLakhs, playerMap)}) returned back to squad.`,
+        trade.proposerFranchise
+      );
+      scheduleNextTradeExpiry(record);
+      await saveRoomRecord(record, "full");
+      return toPublicSnapshot(record);
+    }
+
+    if (input.decision === "decline") {
+      if (!trade.targetFranchise || actor.franchiseCode !== trade.targetFranchise) {
+        throw new Error("Only the target franchise can decline a targeted trade.");
+      }
+      trade.status = "declined";
+      trade.resolvedAt = nowIso();
+      record.auction.version += 1;
+      pushSystemChat(
+        record,
+        `${actor.franchiseCode} declined ${trade.proposerFranchise}'s trade offer — players & purse returned.`,
+        actor.franchiseCode
+      );
+      scheduleNextTradeExpiry(record);
+      await saveRoomRecord(record, "full");
+      return toPublicSnapshot(record);
+    }
+
+    // decision === "accept"
+    if (record.room.status !== "in_progress" && record.room.status !== "paused") {
+      throw new Error("Trades can only be accepted while the auction is live or paused.");
+    }
+    if (actor.id === trade.proposerMemberId) {
+      throw new Error("You cannot accept your own trade offer.");
+    }
+    if (trade.targetFranchise && actor.franchiseCode !== trade.targetFranchise) {
+      throw new Error(`This trade is exclusively offered to ${trade.targetFranchise}.`);
+    }
+
+    const proposer = record.members.find(
+      (m) => m.id === trade.proposerMemberId && !m.isKicked && m.role === "player" && m.franchiseCode
+    );
+    if (!proposer || !proposer.franchiseCode) {
+      trade.status = "cancelled";
+      trade.resolvedAt = nowIso();
+      await saveRoomRecord(record, "full");
+      throw new Error("Proposing franchise owner is no longer active.");
+    }
+
+    const cardLimit = record.settings.tradeCardsPerTeam ?? 3;
+    const proposerCardsLeft = Math.max(0, cardLimit - (proposer.tradeCardsUsed ?? 0));
+    const accepterCardsLeft = Math.max(0, cardLimit - (actor.tradeCardsUsed ?? 0));
+    if (proposerCardsLeft <= 0) {
+      throw new Error(`${proposer.franchiseCode} has no Trade Cards left.`);
+    }
+    if (accepterCardsLeft <= 0) {
+      throw new Error(`You have 0 Trade Cards left (0/${cardLimit}).`);
+    }
+
+    const proposerSquad = record.squads.filter((s) => s.memberId === proposer.id);
+    const accepterSquad = record.squads.filter((s) => s.memberId === actor.id);
+    const proposerIds = new Set(proposerSquad.map((s) => s.playerId));
+    const accepterIds = new Set(accepterSquad.map((s) => s.playerId));
+    const accepterLocked = getMemberLockedTradePlayerIds(record, actor.id, trade.id);
+
+    for (const pid of trade.offerPlayerIds) {
+      if (!proposerIds.has(pid)) {
+        throw new Error(`${proposer.franchiseCode} no longer owns ${playerMap.get(pid)?.name ?? pid}.`);
+      }
+    }
+    for (const pid of trade.requestPlayerIds) {
+      if (!accepterIds.has(pid)) {
+        throw new Error(`Your squad does not own ${playerMap.get(pid)?.name ?? pid}.`);
+      }
+      if (accepterLocked.has(pid)) {
+        throw new Error(
+          `${playerMap.get(pid)?.name ?? pid} is currently locked in your own pinned trade offer.`
+        );
+      }
+    }
+
+    const offerSet = new Set(trade.offerPlayerIds);
+    const requestSet = new Set(trade.requestPlayerIds);
+
+    const proposerNewSquad = [
+      ...proposerSquad.filter((s) => !offerSet.has(s.playerId)),
+      ...accepterSquad.filter((s) => requestSet.has(s.playerId)),
+    ];
+    const accepterNewSquad = [
+      ...accepterSquad.filter((s) => !requestSet.has(s.playerId)),
+      ...proposerSquad.filter((s) => offerSet.has(s.playerId)),
+    ];
+
+    const currentLotPlayer = record.auction.currentPlayerId
+      ? playerMap.get(record.auction.currentPlayerId)
+      : null;
+
+    const proposerActiveBidHold =
+      record.auction.lotStatus === "bidding" &&
+      record.auction.highestBidderMemberId === proposer.id;
+    const accepterActiveBidHold =
+      record.auction.lotStatus === "bidding" &&
+      record.auction.highestBidderMemberId === actor.id;
+
+    const proposerMaxSlots =
+      record.settings.maxSquadSize - (proposerActiveBidHold ? 1 : 0);
+    const accepterMaxSlots =
+      record.settings.maxSquadSize - (accepterActiveBidHold ? 1 : 0);
+
+    if (proposerNewSquad.length > proposerMaxSlots) {
+      throw new Error(
+        `${proposer.franchiseCode} would exceed the ${record.settings.maxSquadSize}-player squad limit.`
+      );
+    }
+    if (accepterNewSquad.length > accepterMaxSlots) {
+      throw new Error(
+        `Accepting this trade would exceed your ${record.settings.maxSquadSize}-player squad limit.`
+      );
+    }
+
+    const proposerNewOs = proposerNewSquad.filter(
+      (s) => playerMap.get(s.playerId)?.isOverseas
+    ).length;
+    const accepterNewOs = accepterNewSquad.filter(
+      (s) => playerMap.get(s.playerId)?.isOverseas
+    ).length;
+
+    const proposerOsLimit =
+      record.settings.maxOverseas -
+      (proposerActiveBidHold && currentLotPlayer?.isOverseas ? 1 : 0);
+    const accepterOsLimit =
+      record.settings.maxOverseas -
+      (accepterActiveBidHold && currentLotPlayer?.isOverseas ? 1 : 0);
+
+    if (proposerNewOs > proposerOsLimit) {
+      throw new Error(
+        `${proposer.franchiseCode} would exceed the ${record.settings.maxOverseas}-overseas limit.`
+      );
+    }
+    if (accepterNewOs > accepterOsLimit) {
+      throw new Error(
+        `Accepting this trade would exceed your ${record.settings.maxOverseas}-overseas player limit.`
+      );
+    }
+
+    const proposerOtherReserve = getMemberOpenTradeReservedCashLakhs(
+      record,
+      proposer.id,
+      trade.id
+    );
+    const accepterOtherReserve = getMemberOpenTradeReservedCashLakhs(
+      record,
+      actor.id,
+      trade.id
+    );
+    const proposerBidLakhs = proposerActiveBidHold ? record.auction.currentBidLakhs : 0;
+    const accepterBidLakhs = accepterActiveBidHold ? record.auction.currentBidLakhs : 0;
+
+    const proposerNewPurse =
+      proposer.purseRemainingLakhs - trade.offerCashLakhs + trade.requestCashLakhs;
+    const accepterNewPurse =
+      actor.purseRemainingLakhs - trade.requestCashLakhs + trade.offerCashLakhs;
+
+    if (proposerNewPurse - proposerOtherReserve - proposerBidLakhs < 0) {
+      throw new Error(`${proposer.franchiseCode} no longer has enough free purse to complete this trade.`);
+    }
+    if (accepterNewPurse - accepterOtherReserve - accepterBidLakhs < 0) {
+      throw new Error(
+        `Insufficient free purse (${formatCurrencyLakhs(
+          Math.max(0, actor.purseRemainingLakhs - accepterOtherReserve - accepterBidLakhs)
+        )} available).`
+      );
+    }
+
+    // Execute atomic squad + purse + trade card swap
+    const pureCashForSingleOffer =
+      trade.offerPlayerIds.length === 1 &&
+      trade.requestPlayerIds.length === 0 &&
+      trade.offerCashLakhs === 0 &&
+      trade.requestCashLakhs > 0;
+    const pureCashForSingleRequest =
+      trade.requestPlayerIds.length === 1 &&
+      trade.offerPlayerIds.length === 0 &&
+      trade.requestCashLakhs === 0 &&
+      trade.offerCashLakhs > 0;
+
+    const acquiredTime = nowIso();
+    for (const entry of record.squads) {
+      if (entry.memberId === proposer.id && offerSet.has(entry.playerId)) {
+        entry.memberId = actor.id;
+        entry.franchiseCode = actor.franchiseCode;
+        entry.acquiredAt = acquiredTime;
+        entry.isRetained = false;
+        if (pureCashForSingleOffer) {
+          entry.purchasePriceLakhs = trade.requestCashLakhs;
+        }
+      } else if (entry.memberId === actor.id && requestSet.has(entry.playerId)) {
+        entry.memberId = proposer.id;
+        entry.franchiseCode = proposer.franchiseCode;
+        entry.acquiredAt = acquiredTime;
+        entry.isRetained = false;
+        if (pureCashForSingleRequest) {
+          entry.purchasePriceLakhs = trade.offerCashLakhs;
+        }
+      }
+    }
+
+    proposer.purseRemainingLakhs = proposerNewPurse;
+    actor.purseRemainingLakhs = accepterNewPurse;
+    proposer.tradeCardsUsed = (proposer.tradeCardsUsed ?? 0) + 1;
+    actor.tradeCardsUsed = (actor.tradeCardsUsed ?? 0) + 1;
+
+    trade.status = "accepted";
+    trade.acceptedByMemberId = actor.id;
+    trade.acceptedByFranchise = actor.franchiseCode;
+    trade.resolvedAt = acquiredTime;
+
+    // Cancel any other open trades whose offered players just moved
+    const movedPlayers = new Set([...trade.offerPlayerIds, ...trade.requestPlayerIds]);
+    for (const other of record.trades ?? []) {
+      if (
+        other.id !== trade.id &&
+        other.status === "open" &&
+        other.offerPlayerIds.some((pid) => movedPlayers.has(pid))
+      ) {
+        other.status = "cancelled";
+        other.resolvedAt = acquiredTime;
+      }
+    }
+
+    // Clear Playing XI submissions for either team if any existed
+    record.submissions = record.submissions.filter(
+      (s) => s.memberId !== proposer.id && s.memberId !== actor.id
+    );
+
+    record.auction.version += 1;
+
+    const giveText = describeTradeSide(trade.offerPlayerIds, trade.offerCashLakhs, playerMap);
+    const wantText = describeTradeSide(trade.requestPlayerIds, trade.requestCashLakhs, playerMap);
+
+    pushEvent(record, {
+      eventType: "trade_accepted",
+      actorMemberId: actor.id,
+      franchiseCode: actor.franchiseCode,
+      playerId: trade.offerPlayerIds[0] ?? trade.requestPlayerIds[0] ?? null,
+      amountLakhs: trade.requestCashLakhs || trade.offerCashLakhs || null,
+      summary: `TRADE DONE: ${proposer.franchiseCode} ↔ ${actor.franchiseCode} (${giveText} ⇄ ${wantText})`,
+    });
+    pushSystemChat(
+      record,
+      `🤝 TRADE COMPLETED! ${proposer.franchiseCode} gave [${giveText}] ⇄ ${actor.franchiseCode} gave [${wantText}]. (1 Trade Card used each)`,
+      actor.franchiseCode
+    );
+
+    scheduleNextTradeExpiry(record);
+    await saveRoomRecord(record, "full");
     return toPublicSnapshot(record);
   });
 }

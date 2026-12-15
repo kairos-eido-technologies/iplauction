@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createRoom,
   executeHostAction,
@@ -7,6 +7,8 @@ import {
   joinOrUpdateMember,
   passCurrentLot,
   placeBid,
+  proposeTrade,
+  respondToTrade,
   sendChatMessage,
   submitPlayingXI,
 } from "@/lib/server/auction-engine";
@@ -32,6 +34,7 @@ describe("Kairos IPL Auction Engine End-to-End", () => {
         auctionFormat: "marquee_first",
         enabledFranchises: ["CSK", "MI"],
         roastLevel: "savage",
+        tradeCardsPerTeam: 3,
       },
     });
 
@@ -243,6 +246,7 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
         auctionFormat: "standard",
         enabledFranchises: ["CSK", "LSG", "MI", "RCB", "GT"],
         roastLevel: "savage",
+        tradeCardsPerTeam: 3,
       },
     });
 
@@ -396,6 +400,7 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
         auctionFormat: "standard",
         enabledFranchises: ["CSK", "MI"],
         roastLevel: "savage",
+        tradeCardsPerTeam: 3,
       },
     });
     expect(allPool.snapshot.lots).toHaveLength(466);
@@ -404,4 +409,159 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
     expect(allPool.snapshot.lots[465].setCode).toBe("30L");
     expect(allPool.snapshot.squads).toHaveLength(0);
   });
+
+  it("supports dynamic Trade Cards, live & paused 3-minute pinned chat trades (retained & bought), and auto-expiry", async () => {
+    const created = await createRoom({
+      roomName: "Trade Test Room",
+      hostDisplayName: "HostCSK",
+      hostFranchiseCode: "CSK",
+      settings: {
+        seasonPool: "ipl-2027-official",
+        startingPurseLakhs: 12000,
+        minSquadSize: 15,
+        maxSquadSize: 25,
+        maxOverseas: 8,
+        basePriceMode: "standard",
+        bidIncrementMode: "ipl_tiered",
+        timerDurationSec: 15,
+        auctionFormat: "standard",
+        enabledFranchises: ["CSK", "MI"],
+        roastLevel: "savage",
+        tradeCardsPerTeam: 4,
+      },
+    });
+    const code = created.snapshot.room.code;
+    const hostToken = created.participantToken;
+    expect(created.snapshot.settings.tradeCardsPerTeam).toBe(4);
+
+    // Host updates trade cards dynamically to 3
+    const updatedCards = await executeHostAction(code, hostToken, {
+      action: "set_trade_cards",
+      tradeCardsPerTeam: 3,
+    });
+    expect(updatedCards.settings.tradeCardsPerTeam).toBe(3);
+
+    const mi = await joinOrUpdateMember({
+      code,
+      displayName: "OwnerMI",
+      role: "player",
+      franchiseCode: "MI",
+    });
+
+    // Cannot trade before auction starts
+    const cskRetained = mi.snapshot.squads.find((s) => s.franchiseCode === "CSK")!;
+    await expect(
+      proposeTrade({
+        code,
+        participantToken: hostToken,
+        targetFranchise: null,
+        offerPlayerIds: [cskRetained.playerId],
+        offerCashLakhs: 0,
+        requestPlayerIds: [],
+        requestCashLakhs: 500,
+      })
+    ).rejects.toThrow(/live or paused/i);
+
+    // Start live auction & buy 1 player for MI so we test both retained and bought trades
+    await executeHostAction(code, hostToken, { action: "start_auction" });
+    await placeBid({ code, participantToken: mi.participantToken });
+    const soldSnap = await passCurrentLot({ code, participantToken: hostToken });
+    const miBoughtEntry = soldSnap.squads.find(
+      (s) => s.franchiseCode === "MI" && !s.isRetained
+    )!;
+    expect(miBoughtEntry).toBeTruthy();
+
+    // 1. Live Open Trade in Chat (CSK offers retained player for 200L cash -> MI accepts!)
+    const cskPurseBefore = soldSnap.members.find((m) => m.franchiseCode === "CSK")!.purseRemainingLakhs;
+    const miPurseBefore = soldSnap.members.find((m) => m.franchiseCode === "MI")!.purseRemainingLakhs;
+
+    const proposedLive = await proposeTrade({
+      code,
+      participantToken: hostToken,
+      targetFranchise: null,
+      offerPlayerIds: [cskRetained.playerId],
+      offerCashLakhs: 0,
+      requestPlayerIds: [],
+      requestCashLakhs: 200,
+      note: "Need extra purse!",
+    });
+    expect(proposedLive.trade.status).toBe("open");
+
+    const afterAcceptLive = await respondToTrade({
+      code,
+      participantToken: mi.participantToken,
+      tradeId: proposedLive.trade.id,
+      decision: "accept",
+    });
+    expect(
+      afterAcceptLive.squads.find((s) => s.playerId === cskRetained.playerId)?.franchiseCode
+    ).toBe("MI");
+    expect(afterAcceptLive.members.find((m) => m.franchiseCode === "CSK")?.purseRemainingLakhs).toBe(
+      cskPurseBefore + 200
+    );
+    expect(afterAcceptLive.members.find((m) => m.franchiseCode === "MI")?.purseRemainingLakhs).toBe(
+      miPurseBefore - 200
+    );
+    expect(afterAcceptLive.members.find((m) => m.franchiseCode === "CSK")?.tradeCardsUsed).toBe(1);
+    expect(afterAcceptLive.members.find((m) => m.franchiseCode === "MI")?.tradeCardsUsed).toBe(1);
+
+    // 2. Pause auction & verify MI can trade its bought player for another CSK retained player while paused
+    await executeHostAction(code, hostToken, { action: "pause_auction" });
+    const cskRetained2 = afterAcceptLive.squads.find(
+      (s) => s.franchiseCode === "CSK" && s.isRetained
+    )!;
+    const proposedPaused = await proposeTrade({
+      code,
+      participantToken: mi.participantToken,
+      targetFranchise: "CSK",
+      offerPlayerIds: [miBoughtEntry.playerId],
+      offerCashLakhs: 50,
+      requestPlayerIds: [cskRetained2.playerId],
+      requestCashLakhs: 0,
+    });
+    expect(proposedPaused.trade.status).toBe("open");
+
+    const afterAcceptPaused = await respondToTrade({
+      code,
+      participantToken: hostToken,
+      tradeId: proposedPaused.trade.id,
+      decision: "accept",
+    });
+    expect(
+      afterAcceptPaused.squads.find((s) => s.playerId === miBoughtEntry.playerId)?.franchiseCode
+    ).toBe("CSK");
+    expect(afterAcceptPaused.members.find((m) => m.franchiseCode === "CSK")?.tradeCardsUsed).toBe(2);
+    expect(afterAcceptPaused.members.find((m) => m.franchiseCode === "MI")?.tradeCardsUsed).toBe(2);
+
+    // 3. 3-minute auto-expiry test: unaccepted pinned trade returns player & consumes 0 trade cards
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.now();
+    vi.setSystemTime(now);
+    const expiringTrade = await proposeTrade({
+      code,
+      participantToken: hostToken,
+      targetFranchise: null,
+      offerPlayerIds: [miBoughtEntry.playerId],
+      offerCashLakhs: 100,
+      requestPlayerIds: [],
+      requestCashLakhs: 400,
+    });
+    expect(expiringTrade.trade.status).toBe("open");
+
+    // Advance 3m 05s -> trade expires cleanly back to CSK without consuming CSK's 3rd card
+    vi.setSystemTime(now + 185_000);
+    const afterExpiry = await getRoomSnapshot(code, hostToken);
+    expect(afterExpiry.snapshot.trades[0].status).toBe("expired");
+    expect(
+      afterExpiry.snapshot.squads.find((s) => s.playerId === miBoughtEntry.playerId)?.franchiseCode
+    ).toBe("CSK");
+    expect(
+      afterExpiry.snapshot.members.find((m) => m.franchiseCode === "CSK")?.tradeCardsUsed
+    ).toBe(2);
+    vi.useRealTimers();
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });

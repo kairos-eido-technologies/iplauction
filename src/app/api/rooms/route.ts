@@ -38,6 +38,7 @@ const createRoomSchema = z.object({
       .default("standard"),
     enabledFranchises: z.array(z.enum(validCodes)).min(2).max(10),
     roastLevel: z.enum(["friendly", "savage", "no_mercy"]).default("savage"),
+    tradeCardsPerTeam: z.number().int().min(0).max(10).default(3),
   }),
 });
 

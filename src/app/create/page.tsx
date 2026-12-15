@@ -60,6 +60,7 @@ export default function CreateRoomPage() {
     useState<BidIncrementMode>("ipl_tiered");
   const [timerDurationSec, setTimerDurationSec] = useState<number>(15);
   const [customTimer, setCustomTimer] = useState<string>("");
+  const [tradeCardsPerTeam, setTradeCardsPerTeam] = useState<number>(3);
   const [auctionFormat, setAuctionFormat] =
     useState<AuctionFormat>("standard");
   const [enabledFranchises, setEnabledFranchises] = useState<FranchiseCode[]>(
@@ -124,6 +125,7 @@ export default function CreateRoomPage() {
             auctionFormat,
             enabledFranchises,
             roastLevel,
+            tradeCardsPerTeam: Math.max(0, Math.min(10, tradeCardsPerTeam)),
           },
         }),
       });
@@ -443,6 +445,45 @@ export default function CreateRoomPage() {
                     />
                   </div>
                 </div>
+              </div>
+
+              <div>
+                <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  Trade Cards per Franchise ({tradeCardsPerTeam === 0 ? "Disabled" : `${tradeCardsPerTeam} Cards`})
+                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  {[0, 3, 4, 5].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setTradeCardsPerTeam(cnt)}
+                      className={`rounded-xl border px-4 py-2 text-sm font-bold transition cursor-pointer ${
+                        tradeCardsPerTeam === cnt
+                          ? "border-emerald-400 bg-emerald-400 text-slate-950"
+                          : "border-white/15 bg-slate-950/60 text-slate-200 hover:border-white/30"
+                      }`}
+                    >
+                      {cnt === 0 ? "0 (Off)" : `${cnt} Cards`}
+                    </button>
+                  ))}
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={tradeCardsPerTeam}
+                      onChange={(e) =>
+                        setTradeCardsPerTeam(
+                          Math.max(0, Math.min(10, Number(e.target.value) || 0))
+                        )
+                      }
+                      className="w-24 h-10"
+                    />
+                  </div>
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  Allows player/cash swaps pinned in Live Chat for 3 minutes (retained & bought players). Host can also change this dynamically later.
+                </p>
               </div>
 
               <div>
