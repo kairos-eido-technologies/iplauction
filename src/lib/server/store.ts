@@ -813,10 +813,30 @@ async function syncRoomToSupabase(
     );
   }
 
-  // Sync team_squads (delete removed entries like reverted sales or switched retentions, then upsert current)
-  await admin.from("team_squads").delete().eq("room_id", record.room.id);
+  // Sync team_squads atomically via upsert, removing only players no longer in any squad
+  const currentPlayerIds = new Set(record.squads.map((s) => s.playerId));
+  const { data: existingSquadRows, error: existingSquadErr } = await admin
+    .from("team_squads")
+    .select("player_id")
+    .eq("room_id", record.room.id);
+  if (existingSquadErr) {
+    console.error("[supabase sync team_squads select]", existingSquadErr);
+  } else if (existingSquadRows && existingSquadRows.length > 0) {
+    const removedPlayerIds = existingSquadRows
+      .map((row) => row.player_id as string)
+      .filter((playerId) => !currentPlayerIds.has(playerId));
+    if (removedPlayerIds.length > 0) {
+      const { error: deleteErr } = await admin
+        .from("team_squads")
+        .delete()
+        .eq("room_id", record.room.id)
+        .in("player_id", removedPlayerIds);
+      if (deleteErr) console.error("[supabase sync team_squads delete]", deleteErr);
+    }
+  }
+
   if (record.squads.length > 0) {
-    await admin.from("team_squads").insert(
+    const { error: squadUpsertErr } = await admin.from("team_squads").upsert(
       record.squads.map((s) => ({
         id: s.id,
         room_id: record.room.id,
@@ -826,8 +846,10 @@ async function syncRoomToSupabase(
         purchase_price_lakhs: s.purchasePriceLakhs,
         acquired_at: s.acquiredAt,
         is_retained: Boolean(s.isRetained),
-      }))
+      })),
+      { onConflict: "room_id,player_id" }
     );
+    if (squadUpsertErr) console.error("[supabase sync team_squads upsert]", squadUpsertErr);
   }
 
   if (record.chatMessages.length > 0) {
