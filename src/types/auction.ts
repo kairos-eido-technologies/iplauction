@@ -265,6 +265,9 @@ export interface TeamEvaluation {
   bowlingScore: number;
   balanceScore: number;
   formScore: number;
+  playingXiScore: number;
+  impactPlayerScore: number;
+  overallSquadScore: number;
   subScores: {
     topOrder: number;
     middleOrder: number;
@@ -278,6 +281,18 @@ export interface TeamEvaluation {
     benchStrength: number;
     auctionValue: number;
   };
+  selectedCaptain: { playerId: string; playerName: string } | null;
+  selectedViceCaptain: { playerId: string; playerName: string } | null;
+  recommendedCaptain: {
+    playerId: string;
+    playerName: string;
+    role: PlayerRole;
+    reason: string;
+  } | null;
+  playingXiSummary: string;
+  impactVerdict: string;
+  overallSquadVerdict: string;
+  captainVerdict: string;
   bestBargain: { playerId: string; playerName: string; priceLakhs: number; note: string } | null;
   mostOverpriced: { playerId: string; playerName: string; priceLakhs: number; note: string } | null;
   biggestWeakness: string;

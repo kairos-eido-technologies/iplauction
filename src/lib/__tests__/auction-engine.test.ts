@@ -216,6 +216,11 @@ describe("Kairos IPL Auction Engine End-to-End", () => {
     expect(ranked.evaluations[0].rank).toBe(1);
     expect(ranked.evaluations[1].rank).toBe(2);
     expect(ranked.evaluations[0].roast.length).toBeGreaterThan(20);
+    expect(ranked.evaluations[0].playingXiScore).toBeGreaterThan(0);
+    expect(ranked.evaluations[0].impactPlayerScore).toBeGreaterThan(0);
+    expect(ranked.evaluations[0].overallSquadScore).toBeGreaterThan(0);
+    expect(ranked.evaluations[0].recommendedCaptain).toBeTruthy();
+    expect(ranked.evaluations[0].captainVerdict.length).toBeGreaterThan(10);
   });
 
   it("parses CSV players without inventing missing stats", () => {
@@ -382,6 +387,11 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
     // All 3 teams locked -> AI Rank Reveal triggered automatically!
     expect(afterGtXi.evaluations).toHaveLength(3);
     expect(afterGtXi.evaluations[0].rank).toBe(1);
+    expect(afterGtXi.evaluations[0].selectedCaptain).toBeTruthy();
+    expect(afterGtXi.evaluations[0].recommendedCaptain).toBeTruthy();
+    expect(afterGtXi.evaluations[0].impactVerdict.length).toBeGreaterThan(10);
+    expect(afterGtXi.evaluations[0].overallSquadVerdict.length).toBeGreaterThan(10);
+    expect(afterGtXi.evaluations[0].captainVerdict.length).toBeGreaterThan(10);
 
     // Verify all-auction pool includes 184 retained + 282 auction = 466 lots
     const allPool = await createRoom({

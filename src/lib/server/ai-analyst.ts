@@ -1,16 +1,21 @@
 import type { RoastLevel, TeamEvaluation } from "@/types/auction";
+import type { DeterministicEvaluation } from "@/lib/server/scoring-engine";
 import { formatCurrencyLakhs } from "@/lib/format";
 
-type DeterministicTeamEval = Omit<
+function stripAiContext(ev: DeterministicEvaluation): Omit<
   TeamEvaluation,
   "aiProvider" | "verdict" | "roast" | "roastLevel"
->;
+> {
+  const { aiContext: _ignored, ...rest } = ev;
+  void _ignored;
+  return rest;
+}
 
 function buildFallbackCommentary(
-  ev: DeterministicTeamEval,
+  ev: DeterministicEvaluation,
   roastLevel: RoastLevel,
   totalTeams: number
-): { verdict: string; roast: string } {
+): { verdict: string; captainVerdict: string; roast: string } {
   const rankTag =
     ev.rank === 1
       ? "Title Favorites"
@@ -18,7 +23,9 @@ function buildFallbackCommentary(
       ? "Playoff Contenders"
       : "Wooden Spoon Watch";
 
-  const verdict = `${rankTag} (#${ev.rank}/${totalTeams}) — ${ev.franchiseCode} posted ${ev.overallScore}/100 overall (Bat ${ev.battingScore}, Bowl ${ev.bowlingScore}, Balance ${ev.balanceScore}). ${ev.strengths[0]}. Primary concern: ${ev.biggestWeakness}.`;
+  const verdict = `${rankTag} (#${ev.rank}/${totalTeams}) — ${ev.franchiseCode} scored ${ev.overallScore}/100 (Playing XI ${ev.playingXiScore}, Impact ${ev.impactPlayerScore}, Overall Squad ${ev.overallSquadScore}). ${ev.impactVerdict} ${ev.overallSquadVerdict}`;
+
+  const captainVerdict = ev.captainVerdict;
 
   const overpaidSnippet = ev.mostOverpriced
     ? `Paying ${formatCurrencyLakhs(ev.mostOverpriced.priceLakhs)} for ${ev.mostOverpriced.playerName}`
@@ -31,9 +38,10 @@ function buildFallbackCommentary(
   if (roastLevel === "friendly") {
     return {
       verdict,
+      captainVerdict,
       roast:
         ev.rank === 1
-          ? `Clean auction room discipline from ${ev.franchiseCode}! ${bargainSnippet}, and your Playing XI actually looks like it wants to win a trophy.`
+          ? `Clean auction room discipline from ${ev.franchiseCode}! ${bargainSnippet}, and your Playing XI + Impact Player combo actually looks ready for the playoffs.`
           : `Solid heart from ${ev.franchiseCode}, though ${ev.biggestWeakness.toLowerCase()} might make tight chases stressful. Still, ${bargainSnippet}!`,
     };
   }
@@ -41,16 +49,18 @@ function buildFallbackCommentary(
   if (roastLevel === "no_mercy") {
     return {
       verdict,
+      captainVerdict,
       roast:
         ev.rank === 1
           ? `Even at #1, ${ev.franchiseCode} shouldn't print championship banners yet — ${ev.biggestWeakness.toLowerCase()} is still lurking, and ${overpaidSnippet} nearly needed an audit.`
-          : `${overpaidSnippet} wasn't a bid, it was a charity donation. With ${ev.biggestWeakness.toLowerCase()}, ${ev.franchiseCode}'s auction strategy looked like someone hit BID with their eyes closed during the powerplay.`,
+          : `${overpaidSnippet} wasn't a bid, it was a charity donation. With ${ev.biggestWeakness.toLowerCase()}, ${ev.franchiseCode}'s XI, Impact sub, and bench looked assembled in panic during the final countdown.`,
     };
   }
 
   // Default: savage
   return {
     verdict,
+    captainVerdict,
     roast:
       ev.rank === 1
         ? `${ev.franchiseCode} ran the table at #1, though ${overpaidSnippet} made your purse sweat. Fix ${ev.biggestWeakness.toLowerCase()} and nobody touches this XI.`
@@ -59,7 +69,7 @@ function buildFallbackCommentary(
 }
 
 export async function generateAICommentary(
-  evaluations: DeterministicTeamEval[],
+  evaluations: DeterministicEvaluation[],
   roastLevel: RoastLevel
 ): Promise<TeamEvaluation[]> {
   const provider = (process.env.AI_PROVIDER ?? "groq").toLowerCase();
@@ -73,25 +83,42 @@ export async function generateAICommentary(
         owner: ev.ownerName,
         rank: ev.rank,
         overallScore: ev.overallScore,
+        playingXiScore: ev.playingXiScore,
+        impactPlayerScore: ev.impactPlayerScore,
+        overallSquadScore: ev.overallSquadScore,
         battingScore: ev.battingScore,
         bowlingScore: ev.bowlingScore,
         balanceScore: ev.balanceScore,
         formScore: ev.formScore,
+        playingXI: ev.aiContext.playingXiPlayers,
+        impactPlayer: ev.aiContext.impactPlayerDetails,
+        impactVerdict: ev.impactVerdict,
+        overallSquadSummary: ev.overallSquadVerdict,
+        totalSquadCount: ev.aiContext.totalSquadCount,
+        benchCount: ev.aiContext.benchCount,
+        purseRemainingLakhs: ev.aiContext.purseRemainingLakhs,
+        selectedCaptain: ev.selectedCaptain,
+        selectedViceCaptain: ev.selectedViceCaptain,
+        aiRecommendedCaptain: ev.recommendedCaptain,
         bestBargain: ev.bestBargain,
         mostOverpriced: ev.mostOverpriced,
         biggestWeakness: ev.biggestWeakness,
-        bestImpactChoice: ev.bestImpactChoice,
         strengths: ev.strengths,
         weaknesses: ev.weaknesses,
       }));
 
       const prompt = `You are an entertaining, razor-sharp IPL cricket analyst.
 Roast level: ${roastLevel.toUpperCase()} (friendly = light teasing; savage = witty and brutally honest; no_mercy = merciless cricket comedy).
+Evaluate each team across ALL THREE layers: (1) Playing XI, (2) Impact Player fit, and (3) Overall Squad depth & purse — AND deliver a clear Captain verdict explaining whether the owner's selected captain fits or why the AI's recommended captain (aiRecommendedCaptain) should lead this squad.
+
 Rules:
-1. NEVER change any scores or rankings.
-2. NEVER invent statistics, match results, or players not in the input.
-3. Focus roasts strictly on cricket decisions, auction bids, purse management, and squad balance — never personal traits.
-4. Return ONLY valid JSON: an array of objects with keys: "franchise", "verdict" (2 crisp sentences), "roast" (2-3 punchy sentences).
+1. NEVER change any numerical scores or rankings.
+2. NEVER invent statistics, match results, or players not present in the input JSON.
+3. Focus roasts strictly on cricket decisions, Playing XI balance, Impact Player fit, captaincy choice, auction bids, purse management, and squad depth — never personal traits.
+4. Return ONLY valid JSON: {"reports": [{"franchise": string, "verdict": string, "captainVerdict": string, "roast": string}]}
+   - "verdict": 3 crisp sentences reviewing Playing XI, Impact Player tactical fit, and Overall Squad depth.
+   - "captainVerdict": 1-2 crisp sentences reviewing selectedCaptain vs aiRecommendedCaptain and why that player should captain the team based on the supplied Playing XI & squad stats.
+   - "roast": 2-3 punchy sentences matching the roast level.
 
 Data:
 ${JSON.stringify(summaryPayload)}`;
@@ -104,18 +131,18 @@ ${JSON.stringify(summaryPayload)}`;
         },
         body: JSON.stringify({
           model: groqModel,
-          temperature: 0.75,
+          temperature: 0.7,
           response_format: { type: "json_object" },
           messages: [
             {
               role: "system",
               content:
-                'Respond with JSON object {"reports": [{"franchise": string, "verdict": string, "roast": string}]}.',
+                'Respond strictly with JSON object {"reports": [{"franchise": string, "verdict": string, "captainVerdict": string, "roast": string}]}.',
             },
             { role: "user", content: prompt },
           ],
         }),
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(14000),
       });
 
       if (res.ok) {
@@ -123,7 +150,12 @@ ${JSON.stringify(summaryPayload)}`;
         const rawText = json?.choices?.[0]?.message?.content;
         if (rawText) {
           const parsed = JSON.parse(rawText) as {
-            reports?: Array<{ franchise: string; verdict: string; roast: string }>;
+            reports?: Array<{
+              franchise: string;
+              verdict: string;
+              captainVerdict?: string;
+              roast: string;
+            }>;
           };
           const map = new Map(
             (parsed.reports ?? []).map((r) => [r.franchise.toUpperCase(), r])
@@ -132,8 +164,10 @@ ${JSON.stringify(summaryPayload)}`;
           return evaluations.map((ev) => {
             const ai = map.get(ev.franchiseCode.toUpperCase());
             const fallback = buildFallbackCommentary(ev, roastLevel, evaluations.length);
+            const cleanEv = stripAiContext(ev);
             return {
-              ...ev,
+              ...cleanEv,
+              captainVerdict: ai?.captainVerdict || fallback.captainVerdict,
               aiProvider: ai ? `groq:${groqModel}` : "deterministic-analyst",
               verdict: ai?.verdict || fallback.verdict,
               roast: ai?.roast || fallback.roast,
@@ -149,8 +183,10 @@ ${JSON.stringify(summaryPayload)}`;
 
   return evaluations.map((ev) => {
     const fallback = buildFallbackCommentary(ev, roastLevel, evaluations.length);
+    const cleanEv = stripAiContext(ev);
     return {
-      ...ev,
+      ...cleanEv,
+      captainVerdict: fallback.captainVerdict,
       aiProvider: "deterministic-analyst",
       verdict: fallback.verdict,
       roast: fallback.roast,

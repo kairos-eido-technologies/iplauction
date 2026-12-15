@@ -5,6 +5,7 @@ import { motion } from "framer-motion";
 import confetti from "canvas-confetti";
 import {
   Award,
+  Crown,
   Download,
   Flame,
   Medal,
@@ -13,6 +14,7 @@ import {
   TrendingDown,
   TrendingUp,
   Trophy,
+  Zap,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -343,7 +345,77 @@ export function LeaderboardPanel({
                 </CardHeader>
 
                 <CardContent className="pt-4 space-y-4">
-                  {/* 4 Pillar Scores */}
+                  {/* 3 Evaluation Layers: Playing XI, Impact Player, Overall Squad */}
+                  <div className="grid gap-2.5 sm:grid-cols-3">
+                    <div className="rounded-xl border border-amber-400/30 bg-amber-400/10 p-3">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-amber-300">
+                        <span>Playing XI</span>
+                        <span className="text-base font-black text-white">
+                          {ev.playingXiScore}/100
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-300 leading-snug">
+                        {ev.playingXiSummary || `Bat ${ev.battingScore} • Bowl ${ev.bowlingScore} • Form ${ev.formScore}`}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-3">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-emerald-300">
+                        <span className="inline-flex items-center gap-1">
+                          <Zap className="h-3.5 w-3.5" />
+                          Impact Player
+                        </span>
+                        <span className="text-base font-black text-white">
+                          {ev.impactPlayerScore}/100
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-300 leading-snug">
+                        {ev.impactVerdict || ev.bestImpactChoice}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-sky-400/30 bg-sky-500/10 p-3">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-sky-300">
+                        <span>Overall Squad &amp; Bench</span>
+                        <span className="text-base font-black text-white">
+                          {ev.overallSquadScore}/100
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-300 leading-snug">
+                        {ev.overallSquadVerdict || `Balance ${ev.balanceScore}/100`}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* AI Captaincy Selection & Verdict */}
+                  {(ev.recommendedCaptain || ev.selectedCaptain || ev.captainVerdict) && (
+                    <div className="rounded-xl border border-amber-400/30 bg-slate-950/70 p-3.5 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-black text-amber-300">
+                          <Crown className="h-4 w-4" />
+                          AI Captain Selection &amp; Verdict
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {ev.selectedCaptain && (
+                            <Badge variant="muted" className="text-[10px]">
+                              Owner Pick: {ev.selectedCaptain.playerName}
+                              {ev.selectedViceCaptain
+                                ? ` (VC: ${ev.selectedViceCaptain.playerName})`
+                                : ""}
+                            </Badge>
+                          )}
+                          {ev.recommendedCaptain && (
+                            <Badge variant="gold" className="text-[10px]">
+                              AI Captain: {ev.recommendedCaptain.playerName} ({ev.recommendedCaptain.role})
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                      <p className="text-slate-200 leading-relaxed">
+                        {ev.captainVerdict}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* 4 Core Pillar Scores */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                     {[
                       { label: "Batting", val: ev.battingScore },
