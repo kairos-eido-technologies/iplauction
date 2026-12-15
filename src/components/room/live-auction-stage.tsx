@@ -279,14 +279,14 @@ export function LiveAuctionStage({
   } else if (displayBidderId === me.id) {
     bidDisabledReason = "You hold the highest bid";
   } else if (mySquad.length >= snapshot.settings.maxSquadSize) {
-    bidDisabledReason = "Max squad size reached";
+    bidDisabledReason = `Squad Full (${mySquad.length}/${snapshot.settings.maxSquadSize})`;
   } else if (
     currentPlayer?.isOverseas &&
     myOverseasCount >= snapshot.settings.maxOverseas
   ) {
-    bidDisabledReason = "Max overseas limit reached";
+    bidDisabledReason = `Overseas Limit (${myOverseasCount}/${snapshot.settings.maxOverseas})`;
   } else if (me.purseRemainingLakhs < nextValidBidLakhs) {
-    bidDisabledReason = "Insufficient purse";
+    bidDisabledReason = `Insufficient Purse (${formatCurrencyLakhs(me.purseRemainingLakhs)})`;
   }
 
   const highestBidderMember = displayBidderId
@@ -1002,6 +1002,9 @@ export function LiveAuctionStage({
                 const osCount = sq.filter(
                   (s) => playersMap.get(s.playerId)?.isOverseas
                 ).length;
+                const isSquadFull = sq.length >= snapshot.settings.maxSquadSize;
+                const isOsFull = osCount >= snapshot.settings.maxOverseas;
+                const isLowPurse = owner.purseRemainingLakhs < 30;
                 return (
                   <button
                     key={owner.id}
@@ -1010,6 +1013,8 @@ export function LiveAuctionStage({
                     className={`flex flex-col gap-1.5 rounded-xl border p-2.5 text-left transition cursor-pointer ${
                       owner.id === me.id
                         ? "border-amber-400/60 bg-amber-400/10"
+                        : isSquadFull || isLowPurse
+                        ? "border-rose-500/30 bg-slate-950/40 opacity-80"
                         : "border-white/10 bg-slate-950/60 hover:border-white/30"
                     }`}
                   >
@@ -1018,18 +1023,39 @@ export function LiveAuctionStage({
                       <span className="truncate text-[11px] font-bold text-white">
                         {owner.franchiseCode}
                       </span>
-                      <span className="text-[10px] text-slate-400 ml-auto">
+                      <span
+                        className={`text-[10px] ml-auto font-semibold ${
+                          isSquadFull ? "text-rose-400" : "text-slate-400"
+                        }`}
+                      >
                         {sq.length}/{snapshot.settings.maxSquadSize}
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-black text-emerald-400">
+                      <span
+                        className={`font-black ${
+                          isLowPurse ? "text-rose-400" : "text-emerald-400"
+                        }`}
+                      >
                         {formatCurrencyLakhs(owner.purseRemainingLakhs)}
                       </span>
-                      <span className="text-[10px] text-sky-300">
+                      <span
+                        className={`text-[10px] font-semibold ${
+                          isOsFull ? "text-amber-400" : "text-sky-300"
+                        }`}
+                      >
                         OS {osCount}/{snapshot.settings.maxOverseas}
                       </span>
                     </div>
+                    {(isSquadFull || isOsFull || isLowPurse) && (
+                      <div className="text-[9px] font-extrabold uppercase tracking-wider text-rose-300">
+                        {isSquadFull
+                          ? "Squad Full"
+                          : isLowPurse
+                          ? "Out of Purse"
+                          : "OS Limit Max"}
+                      </div>
+                    )}
                   </button>
                 );
               })}

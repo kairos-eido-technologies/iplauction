@@ -83,8 +83,7 @@ export function UpcomingPanel({ snapshot }: UpcomingPanelProps) {
             </Badge>
           </div>
           <p className="text-xs text-slate-400">
-            Sets run sequentially (Set 1 → Set 39). Within the active set,
-            players appear in random order automatically.
+            Sets run strictly by Base Price (₹2 Cr → ₹1.5 Cr → ₹1.25 Cr → ₹1 Cr → ₹75 L → ₹50 L → ₹40 L → ₹30 L). Within the active set, players come out randomly without ever leaving the set.
           </p>
         </CardHeader>
 

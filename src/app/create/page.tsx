@@ -275,7 +275,8 @@ export default function CreateRoomPage() {
                     ₹47.45 Cr, KKR ₹41.65 Cr, SRH ₹40.15 Cr, DC ₹39.50 Cr, MI
                     ₹32.60 Cr, CSK ₹28.05 Cr, RR ₹27.05 Cr, PBKS ₹18.60 Cr, RCB
                     ₹14.15 Cr, GT ₹8.75 Cr), and the 282 auction players appear
-                    in official Set 1 (BA1) → Set 39 (UAL9) order.
+                    in strict Base-Price Sets (₹2 Cr → ₹30 L, random inside each
+                    set).
                   </div>
                 )}
               </div>

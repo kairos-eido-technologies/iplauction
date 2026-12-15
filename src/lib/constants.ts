@@ -183,25 +183,25 @@ export const ROOM_THEMES: Record<RoomThemeId, RoomTheme> = {
 export const SEASON_POOLS = [
   {
     id: "ipl-2027-official",
-    name: "IPL 2027 Official Mini-Auction (Retained + 39 Sets)",
+    name: "IPL 2027 Official Mini-Auction (Retained + Price Sets)",
     description:
-      "Pre-loads all 184 official 2027 retained players & exact remaining purses + 282 auction players in official Set 1–39 order.",
+      "Pre-loads 184 official 2027 retained players & remaining purses, then auctions 282 players in strict base-price sets (₹2 Cr → ₹30 L, random inside each set).",
   },
   {
     id: "ipl-2027-all-auction",
-    name: "IPL 2027 Full Pool (Retained at Base + 39 Sets)",
+    name: "IPL 2027 Full Pool (Retained at Base + Price Sets)",
     description:
-      "Fresh purse! Auctions all 184 retained 2027 stars starting at base prices, followed by all 282 auction players in Sets 1–39.",
+      "Fresh purse! Auctions all 184 retained 2027 stars + 282 auction players grouped into base-price sets (Set 1: ₹2 Cr → Set 8: ₹30 L, random within each set).",
   },
   {
     id: "ipl-2025-mega",
     name: "Classic Mega Auction Pool (44 Seed Stars)",
-    description: "Balanced marquee + capped + uncapped T20 stars (44 players)",
+    description: "44 IPL stars grouped by base-price sets (₹2 Cr → ₹30 L)",
   },
   {
     id: "ipl-marquee-express",
     name: "Marquee Express Pool (20 Stars)",
-    description: "Fast-paced 20-player superstar auction for quick game nights",
+    description: "Fast-paced 20-player superstar auction grouped by base price",
   },
 ] as const;
 

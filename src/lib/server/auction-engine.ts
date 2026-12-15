@@ -16,6 +16,7 @@ import {
   getPlayersForPool,
   IPL_2027_RETAINED_BY_TEAM,
 } from "@/data/players";
+import { getPriceTierSet } from "@/data/ipl2027";
 import { computeNextValidBidLakhs, formatCurrencyLakhs } from "@/lib/format";
 import { parsePlayersCsv } from "@/lib/csv-import";
 import {
@@ -773,7 +774,9 @@ export async function placeBid(input: {
 
     const memberSquad = record.squads.filter((s) => s.memberId === member.id);
     if (memberSquad.length >= record.settings.maxSquadSize) {
-      throw new Error("Your squad has reached the maximum size limit.");
+      throw new Error(
+        `Squad Full (${memberSquad.length}/${record.settings.maxSquadSize}) — bidding is blocked.`
+      );
     }
 
     if (player.isOverseas) {
@@ -781,7 +784,9 @@ export async function placeBid(input: {
         (s) => playerMap.get(s.playerId)?.isOverseas
       ).length;
       if (overseasCount >= record.settings.maxOverseas) {
-        throw new Error("Overseas player limit reached for your franchise.");
+        throw new Error(
+          `Overseas player limit reached (${overseasCount}/${record.settings.maxOverseas}) — bidding is blocked.`
+        );
       }
     }
 
@@ -888,20 +893,30 @@ export async function passCurrentLot(input: {
 
     // Check if all active eligible owners (excluding current highest bidder) have passed
     const playerMap = buildPlayersMap(record);
+    const currentLot = record.lots[record.auction.currentLotIndex];
     const currentPlayer = record.auction.currentPlayerId
       ? playerMap.get(record.auction.currentPlayerId)
       : null;
+    const nextBidForCheck = currentLot
+      ? computeNextValidBidLakhs(
+          record.auction.currentBidLakhs,
+          currentLot.basePriceLakhs,
+          Boolean(record.auction.highestBidderMemberId),
+          record.settings.bidIncrementMode
+        )
+      : 0;
 
     const otherActiveOwners = record.members.filter((m) => {
       if (m.isKicked || m.role !== "player" || !m.franchiseCode) return false;
       if (m.id === record.auction.highestBidderMemberId) return false;
-      // Check if they even have room/purse to bid; if not, count as effectively unable
+      // Exclude owners capped out by squad limit, overseas limit, or remaining purse
       const squad = record.squads.filter((s) => s.memberId === m.id);
       if (squad.length >= record.settings.maxSquadSize) return false;
       if (currentPlayer?.isOverseas) {
         const os = squad.filter((s) => playerMap.get(s.playerId)?.isOverseas).length;
         if (os >= record.settings.maxOverseas) return false;
       }
+      if (m.purseRemainingLakhs < nextBidForCheck) return false;
       return true;
     });
 
@@ -1107,6 +1122,9 @@ export async function executeHostAction(
           lot.soldToMemberId = null;
           lot.soldToFranchise = null;
           lot.soldPriceLakhs = null;
+          lot.setNo = 99;
+          lot.setCode = "ACC";
+          lot.setLabel = "Set 99 • Accelerated Re-Auction";
         }
         record.auction.version += 1;
         pushEvent(record, {
@@ -1401,18 +1419,28 @@ export async function executeHostAction(
 
         for (const player of imported) {
           if (!existingIds.has(player.id)) {
-            record.customPlayers.push(player);
+            const pSet = getPriceTierSet(player.basePriceLakhs);
+            const enrichedPlayer: Player = {
+              ...player,
+              setNo: pSet.setNo,
+              setCode: pSet.setCode,
+              setLabel: pSet.setLabel,
+            };
+            record.customPlayers.push(enrichedPlayer);
             record.lots.push({
               id: uid(),
-              playerId: player.id,
+              playerId: enrichedPlayer.id,
               lotOrder: nextOrder++,
-              basePriceLakhs: player.basePriceLakhs,
+              basePriceLakhs: enrichedPlayer.basePriceLakhs,
               customTimerSec: null,
               status: "pending",
               soldToMemberId: null,
               soldToFranchise: null,
               soldPriceLakhs: null,
               roundNumber: 1,
+              setNo: pSet.setNo,
+              setCode: pSet.setCode,
+              setLabel: pSet.setLabel,
             });
             addedCount++;
           }

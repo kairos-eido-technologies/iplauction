@@ -169,6 +169,35 @@ const KNOWN_RETAINED_ROLES: Record<string, PlayerRole> = {
   "jacob duffy": "BOWL",
 };
 
+export function getPriceTierSet(basePriceLakhs: number): {
+  setNo: number;
+  setCode: string;
+  setLabel: string;
+} {
+  if (basePriceLakhs >= 200) {
+    return { setNo: 1, setCode: "2CR", setLabel: "Set 1 • ₹2 Cr Base Price" };
+  }
+  if (basePriceLakhs >= 150) {
+    return { setNo: 2, setCode: "1.5CR", setLabel: "Set 2 • ₹1.50 Cr Base Price" };
+  }
+  if (basePriceLakhs >= 125) {
+    return { setNo: 3, setCode: "1.25CR", setLabel: "Set 3 • ₹1.25 Cr Base Price" };
+  }
+  if (basePriceLakhs >= 100) {
+    return { setNo: 4, setCode: "1CR", setLabel: "Set 4 • ₹1 Cr Base Price" };
+  }
+  if (basePriceLakhs >= 75) {
+    return { setNo: 5, setCode: "75L", setLabel: "Set 5 • ₹75 Lakh Base Price" };
+  }
+  if (basePriceLakhs >= 50) {
+    return { setNo: 6, setCode: "50L", setLabel: "Set 6 • ₹50 Lakh Base Price" };
+  }
+  if (basePriceLakhs >= 40) {
+    return { setNo: 7, setCode: "40L", setLabel: "Set 7 • ₹40 Lakh Base Price" };
+  }
+  return { setNo: 8, setCode: "30L", setLabel: "Set 8 • ₹30 Lakh Base Price" };
+}
+
 function slugify(s: string): string {
   return s
     .toLowerCase()
@@ -202,6 +231,7 @@ export function buildIPL2027Catalog(seedPlayers: Player[]): {
         : ap.cua === "Capped"
         ? "capped"
         : "uncapped";
+    const priceSet = getPriceTierSet(ap.basePriceLakhs);
 
     return {
       id: `ipl27-auc-${ap.srNo}-${slugify(ap.name)}`,
@@ -227,9 +257,9 @@ export function buildIPL2027Catalog(seedPlayers: Player[]): {
         ...(ap.caps.ipl > 0 ? [`${ap.caps.ipl} IPL Caps`] : []),
         ...(matchedSeed?.specialties.slice(0, 1) ?? []),
       ],
-      setNo: ap.setNo,
-      setCode: ap.setCode,
-      setLabel: ap.setLabel,
+      setNo: priceSet.setNo,
+      setCode: priceSet.setCode,
+      setLabel: priceSet.setLabel,
       cappedStatus: ap.cua,
       stats: matchedSeed
         ? {
@@ -289,6 +319,7 @@ export function buildIPL2027Catalog(seedPlayers: Player[]): {
         KNOWN_RETAINED_ROLES[rp.cleanName.toLowerCase()] ??
         "AR";
 
+      const retPriceSet = getPriceTierSet(rp.basePriceLakhs);
       const player: Player = {
         id: `ipl27-ret-${teamCode.toLowerCase()}-${slugify(rp.cleanName)}`,
         name: rp.cleanName,
@@ -318,9 +349,9 @@ export function buildIPL2027Catalog(seedPlayers: Player[]): {
           ...(rp.isTraded ? ["Traded"] : []),
           ...(matchedSeed?.specialties.slice(0, 1) ?? []),
         ],
-        setNo: 0,
-        setCode: "RET",
-        setLabel: "Set 0 • IPL 2027 Retained Players (RET)",
+        setNo: retPriceSet.setNo,
+        setCode: retPriceSet.setCode,
+        setLabel: retPriceSet.setLabel,
         retainedTeam: teamCode,
         retentionSalaryLakhs: rp.salaryLakhs,
         stats: matchedSeed

@@ -241,7 +241,7 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
         bidIncrementMode: "ipl_tiered",
         timerDurationSec: 15,
         auctionFormat: "standard",
-        enabledFranchises: ["CSK", "LSG", "MI", "RCB"],
+        enabledFranchises: ["CSK", "LSG", "MI", "RCB", "GT"],
         roastLevel: "savage",
       },
     });
@@ -252,13 +252,14 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
     expect(cskOwner.purseRemainingLakhs).toBe(2805);
     expect(official.snapshot.squads.filter((s) => s.franchiseCode === "CSK" && s.isRetained)).toHaveLength(19);
 
-    // 282 auction players in exact Set 1 -> Set 39 order
+    // 282 auction players in strict Base-Price Sets (Set 1: 2CR -> Set 8: 30L)
     expect(official.snapshot.lots).toHaveLength(282);
     expect(official.snapshot.lots[0].setNo).toBe(1);
-    expect(official.snapshot.lots[0].setCode).toBe("BA1");
+    expect(official.snapshot.lots[0].setCode).toBe("2CR");
     expect(official.snapshot.lots[0].basePriceLakhs).toBe(200);
-    expect(official.snapshot.lots[281].setNo).toBe(39);
-    expect(official.snapshot.lots[281].setCode).toBe("UAL9");
+    expect(official.snapshot.lots[281].setNo).toBe(8);
+    expect(official.snapshot.lots[281].setCode).toBe("30L");
+    expect(official.snapshot.lots[281].basePriceLakhs).toBe(30);
 
     // LSG joins and gets 18 retained players and 4745L (₹47.45 Cr)
     const lsg = await joinOrUpdateMember({
@@ -271,39 +272,73 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
     expect(lsgMember.purseRemainingLakhs).toBe(4745);
     expect(lsg.snapshot.squads.filter((s) => s.franchiseCode === "LSG" && s.isRetained)).toHaveLength(18);
 
-    // Start auction -> opens randomly within Set 1 (BA1)
+    // GT has 22 retained players & 875L (₹8.75 Cr) -> can only buy max 3 more players (25 limit)
+    const gt = await joinOrUpdateMember({
+      code,
+      displayName: "GTOwner",
+      role: "player",
+      franchiseCode: "GT",
+    });
+
+    // Start auction -> opens randomly within Set 1 (2CR)
     const started = await executeHostAction(code, official.participantToken, {
       action: "start_auction",
     });
     const pMap = new Map(started.players.map((p) => [p.id, p]));
     const firstLot = started.lots[started.auction.currentLotIndex];
     expect(firstLot.setNo).toBe(1);
-    expect(firstLot.setCode).toBe("BA1");
+    expect(firstLot.setCode).toBe("2CR");
+    expect(firstLot.basePriceLakhs).toBe(200);
 
-    // Place bid + pass -> triggers SOLD + autoAdvanceAt
+    // Next player stays strictly inside Set 1 (2CR) until Set 1 is exhausted
     await placeBid({ code, participantToken: lsg.participantToken });
-    const soldSnap = await passCurrentLot({
+    const afterCskPass = await passCurrentLot({
       code,
       participantToken: official.participantToken,
+    });
+    expect(afterCskPass.auction.lotStatus).toBe("bidding");
+    const soldSnap = await passCurrentLot({
+      code,
+      participantToken: gt.participantToken,
     });
     expect(soldSnap.auction.lotStatus).toBe("sold");
     expect(soldSnap.auction.autoAdvanceAt).toBeTruthy();
 
-    // Jump to Set 4 FA1 -> random player from Set 4
+    const nextInSet1 = await executeHostAction(code, official.participantToken, {
+      action: "next_player",
+    });
+    expect(nextInSet1.lots[nextInSet1.auction.currentLotIndex].setNo).toBe(1);
+    expect(nextInSet1.lots[nextInSet1.auction.currentLotIndex].setCode).toBe("2CR");
+
+    // Jump to Set 4 (1CR) -> random player from Set 4
     const jumped = await executeHostAction(code, official.participantToken, {
       action: "jump_to_set",
       setNo: 4,
     });
-    expect(jumped.lots[jumped.auction.currentLotIndex].setCode).toBe("FA1");
+    expect(jumped.lots[jumped.auction.currentLotIndex].setCode).toBe("1CR");
     expect(pMap.get(jumped.auction.currentPlayerId!)?.setNo).toBe(4);
 
-    // End auction & test auto-evaluation when BOTH CSK and LSG submit Playing XI + Bench
+    // Jump to Set 8 (30L domestic pool) and verify 25-player limit blocks GT after 3 buys (22 + 3 = 25)
+    await executeHostAction(code, official.participantToken, {
+      action: "jump_to_set",
+      setNo: 8,
+    });
+    for (let i = 0; i < 3; i++) {
+      await placeBid({ code, participantToken: gt.participantToken });
+      await executeHostAction(code, official.participantToken, { action: "next_player" });
+    }
+    await expect(
+      placeBid({ code, participantToken: gt.participantToken })
+    ).rejects.toThrow(/Squad Full/i);
+
+    // End auction & test auto-evaluation when CSK, LSG, and GT all submit Playing XI + Bench
     await executeHostAction(code, official.participantToken, { action: "end_auction" });
     const snapDone = (await getRoomSnapshot(code, official.participantToken)).snapshot;
-    const pickValidXI = (franchise: "CSK" | "LSG") => {
+    const pDoneMap = new Map(snapDone.players.map((p) => [p.id, p]));
+    const pickValidXI = (franchise: "CSK" | "LSG" | "GT") => {
       const sq = snapDone.squads.filter((s) => s.franchiseCode === franchise);
-      const dom = sq.filter((s) => !pMap.get(s.playerId)?.isOverseas);
-      const os = sq.filter((s) => pMap.get(s.playerId)?.isOverseas);
+      const dom = sq.filter((s) => !pDoneMap.get(s.playerId)?.isOverseas);
+      const os = sq.filter((s) => pDoneMap.get(s.playerId)?.isOverseas);
       const xi = [...dom.slice(0, 8), ...os.slice(0, 3)].slice(0, 11).map((s) => s.playerId);
       const imp = sq.find((s) => !xi.includes(s.playerId))!.playerId;
       return { xi, imp };
@@ -318,7 +353,6 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
       viceCaptainId: cskPick.xi[1],
       impactPlayerId: cskPick.imp,
     });
-    // Still waiting for LSG -> evaluations not auto-generated yet
     expect(afterCskXi.evaluations).toHaveLength(0);
 
     const lsgPick = pickValidXI("LSG");
@@ -330,9 +364,20 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
       viceCaptainId: lsgPick.xi[1],
       impactPlayerId: lsgPick.imp,
     });
-    // All teams locked -> AI Rank Reveal triggered automatically!
-    expect(afterLsgXi.evaluations).toHaveLength(2);
-    expect(afterLsgXi.evaluations[0].rank).toBe(1);
+    expect(afterLsgXi.evaluations).toHaveLength(0);
+
+    const gtPick = pickValidXI("GT");
+    const afterGtXi = await submitPlayingXI({
+      code,
+      participantToken: gt.participantToken,
+      playerIds: gtPick.xi,
+      captainId: gtPick.xi[0],
+      viceCaptainId: gtPick.xi[1],
+      impactPlayerId: gtPick.imp,
+    });
+    // All 3 teams locked -> AI Rank Reveal triggered automatically!
+    expect(afterGtXi.evaluations).toHaveLength(3);
+    expect(afterGtXi.evaluations[0].rank).toBe(1);
 
     // Verify all-auction pool includes 184 retained + 282 auction = 466 lots
     const allPool = await createRoom({
@@ -354,8 +399,9 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
       },
     });
     expect(allPool.snapshot.lots).toHaveLength(466);
-    expect(allPool.snapshot.lots[0].setCode).toBe("RET");
-    expect(allPool.snapshot.lots[184].setCode).toBe("BA1");
+    expect(allPool.snapshot.lots[0].setCode).toBe("2CR");
+    expect(allPool.snapshot.lots[0].basePriceLakhs).toBe(200);
+    expect(allPool.snapshot.lots[465].setCode).toBe("30L");
     expect(allPool.snapshot.squads).toHaveLength(0);
   });
 });

@@ -1,5 +1,5 @@
 import type { Player } from "@/types/auction";
-import { buildIPL2027Catalog } from "@/data/ipl2027";
+import { buildIPL2027Catalog, getPriceTierSet } from "@/data/ipl2027";
 
 const SEED_SOURCE = "Curated Development Seed (Not Live Verified)";
 const SEED_NOTE =
@@ -2977,30 +2977,17 @@ export function getPlayersForPool(
   basePriceMode: "standard" | "uniform_50l" | "uniform_200l",
   extraPlayers: Player[] = []
 ): Player[] {
-  let ordered: Player[];
+  let baseList: Player[];
 
   if (seasonPool === "ipl-2027-official") {
-    // Official IPL 2027 Mini-Auction: exact BCCI Set 1 (BA1) -> Set 39 (UAL9) order
-    ordered = [...IPL_2027_AUCTION_PLAYERS, ...extraPlayers];
-    if (auctionFormat === "accelerated") {
-      ordered.sort(
-        (a, b) =>
-          (b.stats.recentFormRating ?? 50) - (a.stats.recentFormRating ?? 50)
-      );
-    }
+    baseList = [...IPL_2027_AUCTION_PLAYERS, ...extraPlayers];
   } else if (seasonPool === "ipl-2027-all-auction") {
-    // All 184 IPL 2027 retained players at base prices (Set 0 RET) + 282 auction players in Sets 1-39
-    ordered = [
+    // Combine all 184 IPL 2027 retained players (at base prices) + 282 auction players into price-tier sets
+    baseList = [
       ...IPL_2027_RETAINED_AS_LOTS,
       ...IPL_2027_AUCTION_PLAYERS,
       ...extraPlayers,
     ];
-    if (auctionFormat === "accelerated") {
-      ordered.sort(
-        (a, b) =>
-          (b.stats.recentFormRating ?? 50) - (a.stats.recentFormRating ?? 50)
-      );
-    }
   } else {
     const combined = [...SEED_PLAYERS, ...extraPlayers];
     let filtered = combined.filter(
@@ -3011,31 +2998,40 @@ export function getPlayersForPool(
     if (filtered.length === 0) {
       filtered = combined.filter((p) => p.availabilityStatus === "available");
     }
-
-    const tierRank: Record<Player["marqueeTier"], number> = {
-      marquee: 0,
-      capped: 1,
-      uncapped: 2,
-    };
-
-    ordered = [...filtered];
-    if (auctionFormat === "marquee_first" || auctionFormat === "standard") {
-      ordered.sort((a, b) => tierRank[a.marqueeTier] - tierRank[b.marqueeTier]);
-    } else if (auctionFormat === "accelerated") {
-      ordered.sort(
-        (a, b) =>
-          (b.stats.recentFormRating ?? 50) - (a.stats.recentFormRating ?? 50)
-      );
-    }
+    baseList = [...filtered];
   }
 
-  return ordered.map((p) => ({
-    ...p,
-    basePriceLakhs:
+  // Apply base price mode override, then assign strict base-price Set (Set 1: 2Cr -> Set 8: 30L)
+  const withPriceSets = baseList.map((p) => {
+    const effectiveBase =
       basePriceMode === "uniform_50l"
         ? 50
         : basePriceMode === "uniform_200l"
         ? 200
-        : p.basePriceLakhs,
-  }));
+        : p.basePriceLakhs;
+    const priceSet = getPriceTierSet(effectiveBase);
+    return {
+      ...p,
+      basePriceLakhs: effectiveBase,
+      setNo: priceSet.setNo,
+      setCode: priceSet.setCode,
+      setLabel: priceSet.setLabel,
+    };
+  });
+
+  if (auctionFormat === "accelerated") {
+    withPriceSets.sort(
+      (a, b) =>
+        (a.setNo ?? 99) - (b.setNo ?? 99) ||
+        (b.stats.recentFormRating ?? 50) - (a.stats.recentFormRating ?? 50)
+    );
+  } else {
+    withPriceSets.sort(
+      (a, b) =>
+        (a.setNo ?? 99) - (b.setNo ?? 99) ||
+        b.basePriceLakhs - a.basePriceLakhs
+    );
+  }
+
+  return withPriceSets;
 }
