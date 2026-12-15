@@ -25,7 +25,7 @@ describe("Kairos IPL Auction Engine End-to-End", () => {
         startingPurseLakhs: 12000,
         minSquadSize: 12,
         maxSquadSize: 15,
-        maxOverseas: 6,
+        maxOverseas: 12,
         basePriceMode: "standard",
         bidIncrementMode: "ipl_tiered",
         timerDurationSec: 15,

@@ -99,6 +99,7 @@ export function RoomShell({ code }: { code: string }) {
       const data = await res.json();
       applySnapshot(data.snapshot);
       setMe(data.me ?? null);
+      setConnected(true);
       if (tok) setToken(tok);
       setLoading(false);
     },
@@ -125,6 +126,7 @@ export function RoomShell({ code }: { code: string }) {
         if (!active) return;
         applySnapshot(data.snapshot);
         setMe(data.me ?? null);
+        setConnected(true);
         if (tok) setToken(tok);
         setLoading(false);
       })
@@ -137,12 +139,50 @@ export function RoomShell({ code }: { code: string }) {
     };
   }, [upperCode, applySnapshot]);
 
-  // Real-time SSE + Supabase Broadcast + Reconnect on visibility change
+  // Real-time sync: Supabase Realtime Broadcast (+ fallback poll) in cloud, SSE locally
   useEffect(() => {
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
     let closed = false;
 
+    const supabase = getSupabaseBrowser();
+
+    if (supabase) {
+      // Cloud mode (Vercel + Supabase): avoid long-lived SSE lambdas that hit 300s timeout
+      const channel = supabase
+        .channel(`room:${upperCode}`)
+        .on("broadcast", { event: "room_sync" }, () => {
+          void fetchSnapshot();
+        })
+        .subscribe((status) => {
+          if (status === "SUBSCRIBED") {
+            setConnected(true);
+          }
+        });
+
+      pollTimer = setInterval(() => {
+        if (document.visibilityState === "visible") {
+          void fetchSnapshot();
+        }
+      }, 2500);
+
+      const onVisibility = () => {
+        if (document.visibilityState === "visible") {
+          void fetchSnapshot();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+
+      return () => {
+        closed = true;
+        if (pollTimer) clearInterval(pollTimer);
+        document.removeEventListener("visibilitychange", onVisibility);
+        supabase.removeChannel(channel);
+      };
+    }
+
+    // Local dev mode without Supabase: use SSE stream
     const connectSSE = () => {
       if (closed) return;
       es = new EventSource(`/api/rooms/${upperCode}/stream`);
@@ -169,7 +209,7 @@ export function RoomShell({ code }: { code: string }) {
         es?.close();
         if (!closed) {
           reconnectTimer = setTimeout(() => {
-            fetchSnapshot();
+            void fetchSnapshot();
             connectSSE();
           }, 2500);
         }
@@ -178,20 +218,9 @@ export function RoomShell({ code }: { code: string }) {
 
     connectSSE();
 
-    // Optional Supabase Realtime Broadcast subscription
-    const supabase = getSupabaseBrowser();
-    const channel = supabase
-      ? supabase
-          .channel(`room:${upperCode}`)
-          .on("broadcast", { event: "room_sync" }, () => {
-            fetchSnapshot();
-          })
-          .subscribe()
-      : null;
-
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
-        fetchSnapshot();
+        void fetchSnapshot();
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -201,9 +230,6 @@ export function RoomShell({ code }: { code: string }) {
       es?.close();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       document.removeEventListener("visibilitychange", onVisibility);
-      if (supabase && channel) {
-        supabase.removeChannel(channel);
-      }
     };
   }, [upperCode, fetchSnapshot, applySnapshot]);
 
