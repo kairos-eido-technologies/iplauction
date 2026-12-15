@@ -290,7 +290,7 @@ export function SquadsPanel({
                                       })
                                     }
                                     className="rounded-md border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 hover:bg-amber-400/20 cursor-pointer"
-                                    title={`Pin ${p.name} for trade in chat`}
+                                    title={`Offer ${p.name} on Trade Desk`}
                                   >
                                     Trade
                                   </button>

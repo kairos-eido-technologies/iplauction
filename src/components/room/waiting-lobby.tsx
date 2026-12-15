@@ -292,7 +292,7 @@ export function WaitingLobby({
                 <div className="rounded-xl bg-slate-950/60 p-3 border border-white/10 col-span-2">
                   <div className="text-slate-400">Trade Cards per Team</div>
                   <div className="mt-0.5 font-bold text-amber-300">
-                    {snapshot.settings.tradeCardsPerTeam ?? 3} Cards (3m Pinned Chat Trades — Bought &amp; Retained)
+                    {snapshot.settings.tradeCardsPerTeam ?? 3} Cards (3m Trade Desk Offers — Bought &amp; Retained)
                   </div>
                 </div>
               </div>

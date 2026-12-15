@@ -186,11 +186,11 @@ export function TradeComposerModal({
             </div>
             <div>
               <h3 className="text-sm font-black text-white sm:text-base">
-                Pin Trade Offer in Live Chat
+                Post Trade Offer to Trade Desk
               </h3>
               <p className="text-[11px] text-slate-400 flex items-center gap-2">
                 <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
-                  <Clock className="h-3 w-3" /> Stays pinned 3:00
+                  <Clock className="h-3 w-3" /> Live for 3:00 in Trade Desk
                 </span>
                 <span>•</span>
                 <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
@@ -216,7 +216,7 @@ export function TradeComposerModal({
           {/* Target Franchise */}
           <div>
             <label className="mb-1.5 block text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              Who can accept this pinned trade?
+              Who can accept this trade?
             </label>
             <div className="flex flex-wrap gap-1.5">
               <button
@@ -228,7 +228,7 @@ export function TradeComposerModal({
                     : "border-white/15 bg-slate-900 text-slate-300 hover:border-white/30"
                 }`}
               >
-                Any Team (Open in Chat)
+                Any Team (Open Offer)
               </button>
               {otherOwners.map((owner) => (
                 <button
@@ -506,7 +506,7 @@ export function TradeComposerModal({
               className="gap-1.5"
             >
               <ArrowLeftRight className="h-4 w-4" />
-              {submitting ? "Pinning in Chat..." : "Post & Pin for 3 Minutes"}
+              {submitting ? "Posting Offer..." : "Post 3-Minute Offer"}
             </Button>
           </div>
         </form>

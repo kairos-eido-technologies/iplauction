@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  ArrowLeftRight,
   Gavel,
   History,
   Home,
@@ -31,6 +32,7 @@ import { PlayingXIPanel } from "@/components/room/playing-xi-panel";
 import { LeaderboardPanel } from "@/components/room/leaderboard-panel";
 import { UpcomingPanel } from "@/components/room/upcoming-panel";
 import { TradeComposerModal } from "@/components/room/trade-composer-modal";
+import { TradeDeskDrawer } from "@/components/room/trade-desk-drawer";
 import { ROOM_THEMES } from "@/lib/constants";
 import {
   getStoredParticipantToken,
@@ -61,6 +63,7 @@ export function RoomShell({ code }: { code: string }) {
   const [readChatCount, setReadChatCount] = useState(0);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [themeDropdownOpen, setThemeDropdownOpen] = useState(false);
+  const [tradeDeskOpen, setTradeDeskOpen] = useState(false);
   const [tradeModalOpts, setTradeModalOpts] = useState<{
     targetFranchise?: FranchiseCode | null;
     requestPlayerId?: string | null;
@@ -361,6 +364,18 @@ export function RoomShell({ code }: { code: string }) {
   const isLobby =
     snapshot.room.status === "waiting" || snapshot.room.status === "ready";
 
+  const openTrades = (snapshot.trades ?? []).filter((t) => t.status === "open");
+  const actionableTradeCount = openTrades.filter(
+    (t) =>
+      me.role === "player" &&
+      Boolean(me.franchiseCode) &&
+      me.id !== t.proposerMemberId &&
+      (!t.targetFranchise || t.targetFranchise === me.franchiseCode)
+  ).length;
+  const showTradeDeskButton =
+    (snapshot.settings.tradeCardsPerTeam ?? 3) > 0 ||
+    (snapshot.trades ?? []).length > 0;
+
   const tabs: Array<{ id: RoomTab; label: string; icon: typeof Gavel }> = [
     {
       id: "stage",
@@ -477,6 +492,36 @@ export function RoomShell({ code }: { code: string }) {
               </div>
             )}
 
+            {/* Header Trade Desk */}
+            {showTradeDeskButton && (
+              <Button
+                type="button"
+                size="sm"
+                variant={actionableTradeCount > 0 ? "default" : "secondary"}
+                onClick={() => setTradeDeskOpen(true)}
+                className={`relative gap-1.5 ${
+                  actionableTradeCount > 0
+                    ? "bg-amber-400 text-slate-950 hover:bg-amber-300 font-black"
+                    : "border border-white/15"
+                }`}
+                title="Open Trade Desk"
+              >
+                <ArrowLeftRight className="h-4 w-4" />
+                <span className="hidden sm:inline">Trade Desk</span>
+                {openTrades.length > 0 && (
+                  <span
+                    className={`flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-black ${
+                      actionableTradeCount > 0
+                        ? "bg-slate-950 text-amber-300"
+                        : "bg-amber-400 text-slate-950"
+                    }`}
+                  >
+                    {openTrades.length}
+                  </span>
+                )}
+              </Button>
+            )}
+
             <Button
               size="icon"
               variant="ghost"
@@ -502,11 +547,6 @@ export function RoomShell({ code }: { code: string }) {
             >
               <MessageSquare className="h-4 w-4" />
               <span className="hidden xs:inline">Chat</span>
-              {(snapshot.trades ?? []).some((t) => t.status === "open") && (
-                <span className="rounded-full bg-amber-400 px-1.5 py-0 text-[9px] font-black text-slate-950">
-                  TRADE
-                </span>
-              )}
               {!mobileChatOpen &&
                 snapshot.chatMessages.length > readChatCount && (
                   <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-black text-white">
@@ -633,10 +673,6 @@ export function RoomShell({ code }: { code: string }) {
                       })
                   : undefined
               }
-              onOpenTradeModal={() => setTradeModalOpts({})}
-              onRespondTrade={(p) =>
-                authedFetch(`/api/rooms/${upperCode}/trade`, p)
-              }
             />
           </aside>
         </div>
@@ -677,15 +713,21 @@ export function RoomShell({ code }: { code: string }) {
                         })
                     : undefined
                 }
-                onOpenTradeModal={() => setTradeModalOpts({})}
-                onRespondTrade={(p) =>
-                  authedFetch(`/api/rooms/${upperCode}/trade`, p)
-                }
               />
             </div>
           </div>
         </div>
       )}
+
+      {/* Header Trade Desk Drawer */}
+      <TradeDeskDrawer
+        open={tradeDeskOpen}
+        onClose={() => setTradeDeskOpen(false)}
+        snapshot={snapshot}
+        me={me}
+        onOpenTradeModal={() => setTradeModalOpts({})}
+        onRespondTrade={(p) => authedFetch(`/api/rooms/${upperCode}/trade`, p)}
+      />
 
       {/* Trade Composer Modal */}
       {tradeModalOpts !== null && (

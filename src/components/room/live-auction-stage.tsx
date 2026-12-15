@@ -1044,7 +1044,7 @@ export function LiveAuctionStage({
                   className="inline-flex items-center gap-1 rounded-lg border border-amber-400/40 bg-amber-400/15 px-2.5 py-1 text-[11px] font-bold text-amber-300 hover:bg-amber-400/25 cursor-pointer"
                 >
                   <ArrowLeftRight className="h-3 w-3" />
-                  Pin Trade in Chat (
+                  Propose Trade (
                   {Math.max(
                     0,
                     (snapshot.settings.tradeCardsPerTeam ?? 3) -

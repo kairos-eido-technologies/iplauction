@@ -52,8 +52,8 @@ function buildFallbackCommentary(
       captainVerdict,
       roast:
         ev.rank === 1
-          ? `Even at #1, ${ev.franchiseCode} shouldn't print championship banners yet — ${ev.biggestWeakness.toLowerCase()} is still lurking, and ${overpaidSnippet} nearly needed an audit.`
-          : `${overpaidSnippet} wasn't a bid, it was a charity donation. With ${ev.biggestWeakness.toLowerCase()}, ${ev.franchiseCode}'s XI, Impact sub, and bench looked assembled in panic during the final countdown.`,
+          ? `Congrats to ${ev.ownerName} on somehow dragging ${ev.franchiseCode} to #1 despite clearly blacking out in the auction room. ${overpaidSnippet} was highway robbery in broad daylight, and with ${ev.biggestWeakness.toLowerCase()}, even a blindfolded tailender could sniff out a choke job here.`
+          : `${overpaidSnippet} wasn't an auction strategy — it was ${ev.ownerName} lighting Monopoly money on fire while everybody else laughed. Between ${ev.biggestWeakness.toLowerCase()} and a bench held together by duct tape, ${ev.franchiseCode}'s entire XI + Impact sub looks like a live tribute to the wooden spoon.`,
     };
   }
 
@@ -63,8 +63,33 @@ function buildFallbackCommentary(
     captainVerdict,
     roast:
       ev.rank === 1
-        ? `${ev.franchiseCode} ran the table at #1, though ${overpaidSnippet} made your purse sweat. Fix ${ev.biggestWeakness.toLowerCase()} and nobody touches this XI.`
-        : `${ev.franchiseCode} drafted like cricket doesn't require balance — ${overpaidSnippet}, and now ${ev.biggestWeakness.toLowerCase()}. ${bargainSnippet}, which is your lone alibi.`,
+        ? `${ev.franchiseCode} (${ev.ownerName}) topped the table, even after ${overpaidSnippet} nearly gave the team accountant a stroke. Patch up ${ev.biggestWeakness.toLowerCase()} before someone exposes this paper tiger.`
+        : `${ev.ownerName} drafted ${ev.franchiseCode} like cricket only requires vibes and bad math — ${overpaidSnippet}, and now ${ev.biggestWeakness.toLowerCase()}. ${bargainSnippet}, which is literally the only reason this franchise isn't banned from the playoffs.`,
+  };
+}
+
+function getRoastInstructions(roastLevel: RoastLevel): {
+  toneGuide: string;
+  temperature: number;
+} {
+  if (roastLevel === "friendly") {
+    return {
+      toneGuide:
+        "FRIENDLY: Warm, cheeky banter and light-hearted teasing about auction steals and minor gaps.",
+      temperature: 0.7,
+    };
+  }
+  if (roastLevel === "no_mercy") {
+    return {
+      toneGuide:
+        "NO_MERCY: Full scorched-earth roast-battle comedy. Be relentless, brutal, and mercilessly sarcastic—tear apart terrible auction bids, panicked overpays, clown-car Playing XI selections, wasted Impact subs, atrocious purse management, and wooden-spoon delusion with mic-drop punchlines. Mock the owner's auction decisions without mercy (staying focused on cricket/auction incompetence rather than slurs or hate speech).",
+      temperature: 0.92,
+    };
+  }
+  return {
+    toneGuide:
+      "SAVAGE: Unfiltered, razor-sharp locker-room trash talk. Go hard with biting sarcasm and zero sugarcoating—mock overpriced flops, brain-fade captaincy picks, glaring XI holes, and busted purse discipline (focusing squarely on cricket and auction decisions, never slurs or hate speech).",
+    temperature: 0.85,
   };
 }
 
@@ -107,18 +132,20 @@ export async function generateAICommentary(
         weaknesses: ev.weaknesses,
       }));
 
-      const prompt = `You are an entertaining, razor-sharp IPL cricket analyst.
-Roast level: ${roastLevel.toUpperCase()} (friendly = light teasing; savage = witty and brutally honest; no_mercy = merciless cricket comedy).
+      const { toneGuide, temperature } = getRoastInstructions(roastLevel);
+
+      const prompt = `You are an entertaining, razor-sharp IPL cricket analyst and roast-battle comic.
+Roast level: ${roastLevel.toUpperCase()} — ${toneGuide}
 Evaluate each team across ALL THREE layers: (1) Playing XI, (2) Impact Player fit, and (3) Overall Squad depth & purse — AND deliver a clear Captain verdict explaining whether the owner's selected captain fits or why the AI's recommended captain (aiRecommendedCaptain) should lead this squad.
 
 Rules:
 1. NEVER change any numerical scores or rankings.
 2. NEVER invent statistics, match results, or players not present in the input JSON.
-3. Focus roasts strictly on cricket decisions, Playing XI balance, Impact Player fit, captaincy choice, auction bids, purse management, and squad depth — never personal traits.
+3. Aim all trash talk squarely at cricket decisions, Playing XI balance, Impact Player fit, captaincy blunders, terrible auction bids, purse mismanagement, and squad depth — never use slurs, hate speech, or personal attacks unrelated to the auction.
 4. Return ONLY valid JSON: {"reports": [{"franchise": string, "verdict": string, "captainVerdict": string, "roast": string}]}
    - "verdict": 3 crisp sentences reviewing Playing XI, Impact Player tactical fit, and Overall Squad depth.
    - "captainVerdict": 1-2 crisp sentences reviewing selectedCaptain vs aiRecommendedCaptain and why that player should captain the team based on the supplied Playing XI & squad stats.
-   - "roast": 2-3 punchy sentences matching the roast level.
+   - "roast": 2-3 punchy, hard-hitting sentences matching the roast level.
 
 Data:
 ${JSON.stringify(summaryPayload)}`;
@@ -131,7 +158,7 @@ ${JSON.stringify(summaryPayload)}`;
         },
         body: JSON.stringify({
           model: groqModel,
-          temperature: 0.7,
+          temperature,
           response_format: { type: "json_object" },
           messages: [
             {

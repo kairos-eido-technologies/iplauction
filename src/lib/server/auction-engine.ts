@@ -2031,11 +2031,11 @@ export async function proposeTrade(input: {
       franchiseCode: member.franchiseCode,
       playerId: offerPlayerIds[0] ?? requestPlayerIds[0] ?? null,
       amountLakhs: offerCashLakhs || requestCashLakhs || null,
-      summary: `${member.franchiseCode} pinned 3m trade (${targetLabel}): Gives ${giveText} for ${wantText}`,
+      summary: `${member.franchiseCode} posted 3m trade (${targetLabel}): Gives ${giveText} for ${wantText}`,
     });
     pushSystemChat(
       record,
-      `📌 PINNED TRADE (3:00): ${member.franchiseCode} offers [${giveText}] for [${wantText}] (${resolvedTargetFranchise ? `to ${resolvedTargetFranchise}` : "Open to ANY team"}) — Click Accept in pinned chat!`,
+      `🔄 TRADE OFFER (3:00): ${member.franchiseCode} offers [${giveText}] for [${wantText}] (${resolvedTargetFranchise ? `to ${resolvedTargetFranchise}` : "Open to ANY team"}) — Open Trade Desk in header to respond!`,
       member.franchiseCode
     );
 
