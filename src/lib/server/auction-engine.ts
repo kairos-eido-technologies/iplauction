@@ -24,6 +24,8 @@ import {
   clearLotTimeout,
   clearTradeTimeout,
   getRoomRecord,
+  refreshFastRoomState,
+  saveBidRecordCAS,
   saveRoomRecord,
   scheduleLotTimeout,
   scheduleTradeTimeout,
@@ -689,6 +691,61 @@ export async function getRoomSnapshot(
   });
 }
 
+function hasPendingExpiry(record: StoredRoomRecord): boolean {
+  const nowMs = Date.now();
+  if (record.room.status === "in_progress") {
+    if (
+      record.auction.lotStatus === "bidding" &&
+      record.auction.timerEndsAt &&
+      nowMs >= new Date(record.auction.timerEndsAt).getTime()
+    ) {
+      return true;
+    }
+    if (
+      (record.auction.lotStatus === "sold" ||
+        record.auction.lotStatus === "unsold") &&
+      record.auction.autoAdvanceAt &&
+      nowMs >= new Date(record.auction.autoAdvanceAt).getTime()
+    ) {
+      return true;
+    }
+  }
+  return (record.trades ?? []).some(
+    (t) => t.status === "open" && nowMs >= new Date(t.expiresAt).getTime()
+  );
+}
+
+export async function getRoomSnapshotConditional(input: {
+  code: string;
+  participantToken?: string | null;
+  sinceVersion?: number;
+  sinceUpdatedAt?: string | null;
+}): Promise<
+  | { unchanged: true; serverNow: string }
+  | {
+      unchanged: false;
+      snapshot: PublicRoomSnapshot;
+      me: PublicRoomSnapshot["members"][number] | null;
+    }
+> {
+  if (input.sinceVersion !== undefined && input.sinceUpdatedAt) {
+    const record = await getRoomRecord(input.code);
+    if (!record) {
+      throw new Error("ROOM_NOT_FOUND");
+    }
+    if (
+      record.auction.version === input.sinceVersion &&
+      record.room.updatedAt === input.sinceUpdatedAt &&
+      !hasPendingExpiry(record)
+    ) {
+      return { unchanged: true, serverNow: nowIso() };
+    }
+  }
+
+  const res = await getRoomSnapshot(input.code, input.participantToken);
+  return { unchanged: false, ...res };
+}
+
 export async function joinOrUpdateMember(input: {
   code: string;
   participantToken?: string | null;
@@ -854,128 +911,156 @@ export async function placeBid(input: {
   expectedLotIndex?: number;
 }): Promise<{ snapshot: PublicRoomSnapshot; amountLakhs: number }> {
   return withRoomLock(input.code, async () => {
-    const record = await getRoomRecord(input.code);
+    let record = await getRoomRecord(input.code);
     if (!record) throw new Error("Room not found");
 
-    const settled = settleLotIfExpired(record);
-    const tradeExpired = expireTradesIfNeeded(record);
-    if (settled) {
-      await saveRoomRecord(record, tradeExpired ? "full" : "lot");
-      throw new Error("Bidding timer just expired for this player.");
-    }
+    const MAX_CAS_ATTEMPTS = 8;
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const settled = settleLotIfExpired(record);
+      const tradeExpired = expireTradesIfNeeded(record);
+      if (settled) {
+        await saveRoomRecord(record, tradeExpired ? "full" : "lot");
+        throw new Error("Bidding timer just expired for this player.");
+      }
 
-    if (record.room.status !== "in_progress") {
-      throw new Error("Auction is not currently active.");
-    }
-    if (record.auction.lotStatus !== "bidding" || !record.auction.currentPlayerId) {
-      throw new Error("No player is currently open for bidding.");
-    }
-    if (
-      input.expectedLotIndex !== undefined &&
-      record.auction.currentLotIndex !== input.expectedLotIndex
-    ) {
-      throw new Error("Lot already advanced to another player.");
-    }
+      if (record.room.status !== "in_progress") {
+        throw new Error("Auction is not currently active.");
+      }
+      if (record.auction.lotStatus !== "bidding" || !record.auction.currentPlayerId) {
+        throw new Error("No player is currently open for bidding.");
+      }
+      if (
+        input.expectedLotIndex !== undefined &&
+        record.auction.currentLotIndex !== input.expectedLotIndex
+      ) {
+        throw new Error("Lot already advanced to another player.");
+      }
 
-    const member = record.members.find(
-      (m) => m.participantToken === input.participantToken && !m.isKicked
-    );
-    if (!member || member.role !== "player" || !member.franchiseCode) {
-      throw new Error("Only franchise owners can place bids.");
-    }
-
-    if (record.auction.highestBidderMemberId === member.id) {
-      throw new Error("You already hold the highest bid.");
-    }
-
-    const lot = record.lots[record.auction.currentLotIndex];
-    if (!lot || lot.status !== "active") {
-      throw new Error("Active lot is no longer open.");
-    }
-
-    const playerMap = buildPlayersMap(record);
-    const player = playerMap.get(lot.playerId);
-    if (!player) throw new Error("Player data missing.");
-
-    const memberSquad = record.squads.filter((s) => s.memberId === member.id);
-    if (memberSquad.length >= record.settings.maxSquadSize) {
-      throw new Error(
-        `Squad Full (${memberSquad.length}/${record.settings.maxSquadSize}) — bidding is blocked.`
+      const member = record.members.find(
+        (m) => m.participantToken === input.participantToken && !m.isKicked
       );
-    }
+      if (!member || member.role !== "player" || !member.franchiseCode) {
+        throw new Error("Only franchise owners can place bids.");
+      }
 
-    if (player.isOverseas) {
-      const overseasCount = memberSquad.filter(
-        (s) => playerMap.get(s.playerId)?.isOverseas
-      ).length;
-      if (overseasCount >= record.settings.maxOverseas) {
+      if (record.auction.highestBidderMemberId === member.id) {
+        throw new Error("You already hold the highest bid.");
+      }
+
+      const lot = record.lots[record.auction.currentLotIndex];
+      if (!lot || lot.status !== "active") {
+        throw new Error("Active lot is no longer open.");
+      }
+
+      const playerMap = buildPlayersMap(record);
+      const player = playerMap.get(lot.playerId);
+      if (!player) throw new Error("Player data missing.");
+
+      const memberSquad = record.squads.filter((s) => s.memberId === member.id);
+      if (memberSquad.length >= record.settings.maxSquadSize) {
         throw new Error(
-          `Overseas player limit reached (${overseasCount}/${record.settings.maxOverseas}) — bidding is blocked.`
+          `Squad Full (${memberSquad.length}/${record.settings.maxSquadSize}) — bidding is blocked.`
         );
       }
-    }
 
-    const nextBid = computeNextValidBidLakhs(
-      record.auction.currentBidLakhs,
-      lot.basePriceLakhs,
-      Boolean(record.auction.highestBidderMemberId),
-      record.settings.bidIncrementMode
-    );
+      if (player.isOverseas) {
+        const overseasCount = memberSquad.filter(
+          (s) => playerMap.get(s.playerId)?.isOverseas
+        ).length;
+        if (overseasCount >= record.settings.maxOverseas) {
+          throw new Error(
+            `Overseas player limit reached (${overseasCount}/${record.settings.maxOverseas}) — bidding is blocked.`
+          );
+        }
+      }
 
-    const reservedTradeCash = getMemberOpenTradeReservedCashLakhs(record, member.id);
-    const availablePurse = member.purseRemainingLakhs - reservedTradeCash;
-    if (availablePurse < nextBid) {
-      throw new Error(
-        reservedTradeCash > 0
-          ? `Insufficient free purse (${formatCurrencyLakhs(availablePurse)} available; ${formatCurrencyLakhs(reservedTradeCash)} locked in pinned trade).`
-          : `Insufficient purse (${formatCurrencyLakhs(member.purseRemainingLakhs)} left).`
+      const nextBid = computeNextValidBidLakhs(
+        record.auction.currentBidLakhs,
+        lot.basePriceLakhs,
+        Boolean(record.auction.highestBidderMemberId),
+        record.settings.bidIncrementMode
       );
+
+      const reservedTradeCash = getMemberOpenTradeReservedCashLakhs(record, member.id);
+      const availablePurse = member.purseRemainingLakhs - reservedTradeCash;
+      if (availablePurse < nextBid) {
+        throw new Error(
+          reservedTradeCash > 0
+            ? `Insufficient free purse (${formatCurrencyLakhs(availablePurse)} available; ${formatCurrencyLakhs(reservedTradeCash)} locked in pinned trade).`
+            : `Insufficient purse (${formatCurrencyLakhs(member.purseRemainingLakhs)} left).`
+        );
+      }
+
+      const expectedVersion = record.auction.version;
+      const timerSec = lot.customTimerSec ?? record.auction.timerDurationSec;
+      const newEndsAt = new Date(Date.now() + timerSec * 1000).toISOString();
+
+      const candidate: StoredRoomRecord = {
+        ...record,
+        room: { ...record.room },
+        auction: {
+          ...record.auction,
+          currentBidLakhs: nextBid,
+          highestBidderMemberId: member.id,
+          highestBidderFranchise: member.franchiseCode,
+          timerEndsAt: newEndsAt,
+          passedMemberIds: record.auction.passedMemberIds.filter(
+            (id) => id !== member.id
+          ),
+          version: expectedVersion + 1,
+          lastTransitionNote: `${member.franchiseCode} bid ${formatCurrencyLakhs(nextBid)}`,
+        },
+        bids: [...record.bids],
+        events: [...record.events],
+        chatMessages: [...record.chatMessages],
+      };
+
+      candidate.bids.unshift({
+        id: uid(),
+        playerId: player.id,
+        memberId: member.id,
+        franchiseCode: member.franchiseCode,
+        amountLakhs: nextBid,
+        createdAt: nowIso(),
+      });
+      if (candidate.bids.length > 300) candidate.bids.length = 300;
+
+      pushEvent(candidate, {
+        eventType: "bid",
+        actorMemberId: member.id,
+        franchiseCode: member.franchiseCode,
+        playerId: player.id,
+        amountLakhs: nextBid,
+        summary: `${member.franchiseCode} placed a bid of ${formatCurrencyLakhs(nextBid)} for ${player.name}`,
+      });
+      pushSystemChat(
+        candidate,
+        `${member.franchiseCode} placed a bid of ${formatCurrencyLakhs(nextBid)}!`,
+        member.franchiseCode
+      );
+
+      const casResult = await saveBidRecordCAS(
+        candidate,
+        expectedVersion,
+        tradeExpired ? "full" : "bid"
+      );
+
+      if (casResult === "committed") {
+        scheduleAutoSettleIfActive(candidate);
+        return {
+          snapshot: toPublicSnapshot(candidate),
+          amountLakhs: nextBid,
+        };
+      }
+
+      // Multi-lambda CAS conflict: wait briefly with jitter, refresh auction state, and escalate cleanly
+      await new Promise((r) => setTimeout(r, 12 + Math.floor(Math.random() * 25)));
+      const refreshed = await refreshFastRoomState(record);
+      if (!refreshed) throw new Error("Room not found");
+      record = refreshed;
     }
 
-    const timerSec = lot.customTimerSec ?? record.auction.timerDurationSec;
-    const newEndsAt = new Date(Date.now() + timerSec * 1000).toISOString();
-
-    record.auction.currentBidLakhs = nextBid;
-    record.auction.highestBidderMemberId = member.id;
-    record.auction.highestBidderFranchise = member.franchiseCode;
-    record.auction.timerEndsAt = newEndsAt;
-    record.auction.passedMemberIds = record.auction.passedMemberIds.filter(
-      (id) => id !== member.id
-    );
-    record.auction.version += 1;
-    record.auction.lastTransitionNote = `${member.franchiseCode} bid ${formatCurrencyLakhs(nextBid)}`;
-
-    record.bids.unshift({
-      id: uid(),
-      playerId: player.id,
-      memberId: member.id,
-      franchiseCode: member.franchiseCode,
-      amountLakhs: nextBid,
-      createdAt: nowIso(),
-    });
-    if (record.bids.length > 300) record.bids.length = 300;
-
-    pushEvent(record, {
-      eventType: "bid",
-      actorMemberId: member.id,
-      franchiseCode: member.franchiseCode,
-      playerId: player.id,
-      amountLakhs: nextBid,
-      summary: `${member.franchiseCode} placed a bid of ${formatCurrencyLakhs(nextBid)} for ${player.name}`,
-    });
-    pushSystemChat(
-      record,
-      `${member.franchiseCode} placed a bid of ${formatCurrencyLakhs(nextBid)}!`,
-      member.franchiseCode
-    );
-
-    scheduleAutoSettleIfActive(record);
-    await saveRoomRecord(record, tradeExpired ? "full" : "bid");
-
-    return {
-      snapshot: toPublicSnapshot(record),
-      amountLakhs: nextBid,
-    };
+    throw new Error("High bid traffic — please click Bid again.");
   });
 }
 
@@ -989,7 +1074,7 @@ export async function passCurrentLot(input: {
 
     const settled = settleLotIfExpired(record);
     if (settled) {
-      await saveRoomRecord(record);
+      await saveRoomRecord(record, "lot");
       return toPublicSnapshot(record);
     }
 
@@ -1063,7 +1148,7 @@ export async function passCurrentLot(input: {
       }
     }
 
-    await saveRoomRecord(record, "full");
+    await saveRoomRecord(record, "lot");
     return toPublicSnapshot(record);
   });
 }
@@ -1609,7 +1694,18 @@ export async function executeHostAction(
       }
     }
 
-    await saveRoomRecord(record, "full");
+    const fastLotActions = new Set<HostActionPayload["action"]>([
+      "start_auction",
+      "pause_auction",
+      "resume_auction",
+      "next_player",
+      "skip_player",
+      "end_auction",
+    ]);
+    await saveRoomRecord(
+      record,
+      fastLotActions.has(payload.action) ? "lot" : "full"
+    );
     return toPublicSnapshot(record);
   });
 }

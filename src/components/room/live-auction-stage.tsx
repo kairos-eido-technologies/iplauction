@@ -40,6 +40,7 @@ import type {
   FranchiseCode,
   PublicRoomSnapshot,
   RoomMember,
+  SquadEntry,
 } from "@/types/auction";
 
 interface LiveAuctionStageProps {
@@ -91,8 +92,19 @@ export function LiveAuctionStage({
     snapshot.auction.timerDurationSec
   );
   const [autoAdvanceSec, setAutoAdvanceSec] = useState<number>(0);
-  const tickSentForVersionRef = useRef<number>(-1);
-  const advanceTickSentForVersionRef = useRef<number>(-1);
+  const lastLotTickRef = useRef<{ version: number; sentAt: number }>({
+    version: -1,
+    sentAt: 0,
+  });
+  const lastAdvanceTickRef = useRef<{ version: number; sentAt: number }>({
+    version: -1,
+    sentAt: 0,
+  });
+  const tickInFlightRef = useRef(false);
+  const onTickRef = useRef(onTick);
+  useEffect(() => {
+    onTickRef.current = onTick;
+  }, [onTick]);
   const prevLotStatusRef = useRef(snapshot.auction.lotStatus);
   const prevBidVersionRef = useRef(snapshot.auction.version);
 
@@ -185,12 +197,24 @@ export function LiveAuctionStage({
         const advMs =
           new Date(snapshot.auction.autoAdvanceAt).getTime() - alignedNow;
         setAutoAdvanceSec(Math.max(0, Math.ceil(advMs / 1000)));
+        const nowLocal = Date.now();
         if (
           advMs <= 0 &&
-          advanceTickSentForVersionRef.current !== snapshot.auction.version
+          !tickInFlightRef.current &&
+          (lastAdvanceTickRef.current.version !== snapshot.auction.version ||
+            nowLocal - lastAdvanceTickRef.current.sentAt >= 450)
         ) {
-          advanceTickSentForVersionRef.current = snapshot.auction.version;
-          onTick().catch(() => {});
+          lastAdvanceTickRef.current = {
+            version: snapshot.auction.version,
+            sentAt: nowLocal,
+          };
+          tickInFlightRef.current = true;
+          onTickRef
+            .current()
+            .catch(() => {})
+            .finally(() => {
+              tickInFlightRef.current = false;
+            });
         }
         return;
       }
@@ -202,6 +226,7 @@ export function LiveAuctionStage({
         snapshot.auction.lotStatus !== "bidding" ||
         (!snapshot.auction.timerEndsAt && !activeOptimistic)
       ) {
+        optimisticEndsRef.current = null;
         setRemainingSec(0);
         return;
       }
@@ -221,23 +246,37 @@ export function LiveAuctionStage({
           };
         }
         targetMs = optimisticEndsRef.current.endsAtMs;
+      } else {
+        optimisticEndsRef.current = null;
       }
       const diffMs = targetMs - alignedNow;
       const sec = Math.max(0, Math.ceil(diffMs / 1000));
       setRemainingSec(sec);
 
+      const nowLocal = Date.now();
       if (
         diffMs <= 0 &&
         !activeOptimistic &&
-        tickSentForVersionRef.current !== snapshot.auction.version
+        !tickInFlightRef.current &&
+        (lastLotTickRef.current.version !== snapshot.auction.version ||
+          nowLocal - lastLotTickRef.current.sentAt >= 450)
       ) {
-        tickSentForVersionRef.current = snapshot.auction.version;
-        onTick().catch(() => {});
+        lastLotTickRef.current = {
+          version: snapshot.auction.version,
+          sentAt: nowLocal,
+        };
+        tickInFlightRef.current = true;
+        onTickRef
+          .current()
+          .catch(() => {})
+          .finally(() => {
+            tickInFlightRef.current = false;
+          });
       }
     };
 
     updateClock();
-    const interval = setInterval(updateClock, 200);
+    const interval = setInterval(updateClock, 100);
     return () => clearInterval(interval);
   }, [
     snapshot.room.status,
@@ -247,14 +286,28 @@ export function LiveAuctionStage({
     snapshot.auction.pausedRemainingMs,
     snapshot.auction.version,
     activeOptimistic,
-    onTick,
   ]);
 
-  // My squad & bidding eligibility calculations
-  const mySquad = snapshot.squads.filter((s) => s.memberId === me.id);
-  const myOverseasCount = mySquad.filter(
-    (s) => playersMap.get(s.playerId)?.isOverseas
-  ).length;
+  // My squad & bidding eligibility calculations (memoized so 100ms timer ticks stay light)
+  const squadsByMemberId = useMemo(() => {
+    const map = new Map<string, SquadEntry[]>();
+    for (const s of snapshot.squads) {
+      const list = map.get(s.memberId);
+      if (list) list.push(s);
+      else map.set(s.memberId, [s]);
+    }
+    return map;
+  }, [snapshot.squads]);
+
+  const mySquad = useMemo(
+    () => squadsByMemberId.get(me.id) ?? [],
+    [squadsByMemberId, me.id]
+  );
+  const myOverseasCount = useMemo(
+    () =>
+      mySquad.filter((s) => playersMap.get(s.playerId)?.isOverseas).length,
+    [mySquad, playersMap]
+  );
   const remainingSlots = Math.max(
     0,
     snapshot.settings.maxSquadSize - mySquad.length
@@ -316,12 +369,15 @@ export function LiveAuctionStage({
     ? snapshot.bids.filter((b) => b.playerId === currentPlayer.id).slice(0, 8)
     : [];
 
-  const pendingLotsCount = snapshot.lots.filter(
-    (l) => l.status === "pending"
-  ).length;
-  const unsoldCount = snapshot.lots.filter(
-    (l) => l.status === "unsold" || l.status === "skipped"
-  ).length;
+  const { pendingLotsCount, unsoldCount } = useMemo(() => {
+    let pending = 0;
+    let unsold = 0;
+    for (const l of snapshot.lots) {
+      if (l.status === "pending") pending++;
+      else if (l.status === "unsold" || l.status === "skipped") unsold++;
+    }
+    return { pendingLotsCount: pending, unsoldCount: unsold };
+  }, [snapshot.lots]);
 
   const availableSets = useMemo(() => {
     const map = new Map<number, { setNo: number; label: string; pending: number }>();
@@ -1058,7 +1114,7 @@ export function LiveAuctionStage({
             {snapshot.members
               .filter((m) => !m.isKicked && m.role === "player" && m.franchiseCode)
               .map((owner) => {
-                const sq = snapshot.squads.filter((s) => s.memberId === owner.id);
+                const sq = squadsByMemberId.get(owner.id) ?? [];
                 const osCount = sq.filter(
                   (s) => playersMap.get(s.playerId)?.isOverseas
                 ).length;

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { placeBid } from "@/lib/server/auction-engine";
+import { snapshotToDelta } from "@/lib/server/store";
 
 const bidSchema = z.object({
   expectedLotIndex: z.number().int().optional(),
@@ -29,7 +30,10 @@ export async function POST(
       expectedLotIndex: parsed.expectedLotIndex,
     });
 
-    return NextResponse.json(result);
+    return NextResponse.json({
+      delta: snapshotToDelta(result.snapshot, "bid"),
+      amountLakhs: result.amountLakhs,
+    });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Bid rejected" },

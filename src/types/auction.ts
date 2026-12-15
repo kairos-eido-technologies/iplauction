@@ -367,3 +367,20 @@ export interface PublicRoomSnapshot {
   players: Player[];
   serverNow: string;
 }
+
+export type SyncScope = "full" | "bid" | "lot" | "chat";
+
+export interface RoomSyncDelta {
+  version: number;
+  updatedAt: string;
+  serverNow: string;
+  scope: SyncScope;
+  roomStatus: RoomStatus;
+  auction: AuctionState;
+  members?: RoomMember[];
+  changedLots?: AuctionLot[];
+  latestBids?: BidRecord[];
+  latestSquadEntry?: SquadEntry | null;
+  latestChats?: ChatMessage[];
+  latestEvents?: AuctionEvent[];
+}

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { getRoomSnapshot } from "@/lib/server/auction-engine";
+import { getRoomSnapshotConditional } from "@/lib/server/auction-engine";
+import { snapshotToDelta } from "@/lib/server/store";
 
 export async function POST(
   req: Request,
@@ -8,8 +9,25 @@ export async function POST(
   try {
     const { code } = await params;
     const token = req.headers.get("x-participant-token");
-    const data = await getRoomSnapshot(code, token);
-    return NextResponse.json(data);
+    const body = (await req.json().catch(() => ({}))) as {
+      expectedVersion?: number;
+      expectedUpdatedAt?: string;
+    };
+
+    const data = await getRoomSnapshotConditional({
+      code,
+      participantToken: token,
+      sinceVersion: body.expectedVersion,
+      sinceUpdatedAt: body.expectedUpdatedAt,
+    });
+
+    if (data.unchanged) {
+      return NextResponse.json(data);
+    }
+
+    return NextResponse.json({
+      delta: snapshotToDelta(data.snapshot, "lot"),
+    });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Tick sync failed" },

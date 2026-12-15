@@ -44,6 +44,7 @@ import type {
   PublicRoomSnapshot,
   RoastLevel,
   RoomMember,
+  RoomSyncDelta,
   RoomThemeId,
 } from "@/types/auction";
 
@@ -72,9 +73,26 @@ export function RoomShell({ code }: { code: string }) {
 
   const prevStatusRef = useRef<string | null>(null);
   const prevEvalCountRef = useRef<number>(0);
+  const latestVersionRef = useRef<number>(0);
+  const latestUpdatedAtMsRef = useRef<number>(0);
+  const snapshotRef = useRef<PublicRoomSnapshot | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const realtimeSubscribedRef = useRef<boolean>(false);
 
-  const applySnapshot = useCallback((next: PublicRoomSnapshot) => {
-    setSnapshot(next);
+  const adjustSnapshotClock = useCallback(
+    (snap: PublicRoomSnapshot, rttMs: number): PublicRoomSnapshot => {
+      if (rttMs <= 0 || rttMs > 4000) return snap;
+      const srvMs = new Date(snap.serverNow).getTime();
+      if (Number.isNaN(srvMs)) return snap;
+      return {
+        ...snap,
+        serverNow: new Date(srvMs + Math.round(rttMs / 2)).toISOString(),
+      };
+    },
+    []
+  );
+
+  const handleStateTransitions = useCallback((next: PublicRoomSnapshot) => {
     if (
       prevStatusRef.current &&
       prevStatusRef.current !== next.room.status
@@ -90,30 +108,184 @@ export function RoomShell({ code }: { code: string }) {
     prevEvalCountRef.current = next.evaluations.length;
   }, []);
 
+  const applySnapshot = useCallback(
+    (next: PublicRoomSnapshot, force = false) => {
+      const nextUpdatedMs = new Date(next.room.updatedAt).getTime() || 0;
+      if (!force && snapshotRef.current) {
+        if (next.auction.version < latestVersionRef.current) return;
+        if (
+          next.auction.version === latestVersionRef.current &&
+          nextUpdatedMs < latestUpdatedAtMsRef.current
+        ) {
+          return;
+        }
+      }
+
+      latestVersionRef.current = next.auction.version;
+      latestUpdatedAtMsRef.current = nextUpdatedMs;
+      snapshotRef.current = next;
+      setSnapshot(next);
+      setMe((prev) =>
+        prev
+          ? next.members.find((m) => m.id === prev.id) ?? prev
+          : prev
+      );
+      handleStateTransitions(next);
+    },
+    [handleStateTransitions]
+  );
+
   const fetchSnapshot = useCallback(
     async (explicitToken?: string | null) => {
+      pollAbortRef.current?.abort();
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+
       const tok = explicitToken ?? getStoredParticipantToken(upperCode);
       const headers: Record<string, string> = {};
       if (tok) headers["x-participant-token"] = tok;
 
-      const res = await fetch(`/api/rooms/${upperCode}`, {
-        headers,
-        cache: "no-store",
-      });
-      if (res.status === 404) {
-        setNotFound(true);
+      const curSnap = snapshotRef.current;
+      const query =
+        !explicitToken && curSnap
+          ? `?sinceVersion=${latestVersionRef.current}&sinceUpdatedAt=${encodeURIComponent(
+              curSnap.room.updatedAt
+            )}`
+          : "";
+
+      const t0 = Date.now();
+      try {
+        const res = await fetch(`/api/rooms/${upperCode}${query}`, {
+          headers,
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        const rttMs = Date.now() - t0;
+        if (res.status === 404) {
+          setNotFound(true);
+          setLoading(false);
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.unchanged) {
+          setConnected(true);
+          return;
+        }
+        const adjusted = adjustSnapshotClock(data.snapshot, rttMs);
+        applySnapshot(adjusted, Boolean(explicitToken));
+        if (data.me) setMe(data.me);
+        setConnected(true);
+        if (tok) setToken(tok);
         setLoading(false);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      }
+    },
+    [upperCode, adjustSnapshotClock, applySnapshot]
+  );
+
+  const applyDelta = useCallback(
+    (delta: RoomSyncDelta) => {
+      const deltaUpdatedMs = new Date(delta.updatedAt).getTime() || 0;
+      if (delta.version < latestVersionRef.current) return;
+      if (
+        delta.version === latestVersionRef.current &&
+        deltaUpdatedMs <= latestUpdatedAtMsRef.current
+      ) {
         return;
       }
-      if (!res.ok) return;
-      const data = await res.json();
-      applySnapshot(data.snapshot);
-      setMe(data.me ?? null);
-      setConnected(true);
-      if (tok) setToken(tok);
-      setLoading(false);
+
+      const prev = snapshotRef.current;
+      if (!prev) {
+        void fetchSnapshot();
+        return;
+      }
+
+      if (delta.scope === "full") {
+        // Snap active stage & timer immediately, then fetch full room state
+        const quickSnap: PublicRoomSnapshot = {
+          ...prev,
+          room: {
+            ...prev.room,
+            status: delta.roomStatus,
+            updatedAt: delta.updatedAt,
+          },
+          auction: delta.auction,
+          serverNow: delta.serverNow,
+        };
+        applySnapshot(quickSnap);
+        void fetchSnapshot();
+        return;
+      }
+
+      const hadVersionGap = delta.version > prev.auction.version + 1;
+
+      let nextLots = prev.lots;
+      if (delta.changedLots && delta.changedLots.length > 0) {
+        const lotPatchMap = new Map(delta.changedLots.map((l) => [l.id, l]));
+        nextLots = prev.lots.map((l) => lotPatchMap.get(l.id) ?? l);
+      }
+
+      let nextBids = prev.bids;
+      if (delta.latestBids && delta.latestBids.length > 0) {
+        const seen = new Set(prev.bids.map((b) => b.id));
+        const additions = delta.latestBids.filter((b) => !seen.has(b.id));
+        if (additions.length > 0) {
+          nextBids = [...additions, ...prev.bids].slice(0, 300);
+        }
+      }
+
+      let nextSquads = prev.squads;
+      if (
+        delta.latestSquadEntry &&
+        !prev.squads.some((s) => s.id === delta.latestSquadEntry!.id)
+      ) {
+        nextSquads = [...prev.squads, delta.latestSquadEntry];
+      }
+
+      let nextChats = prev.chatMessages;
+      if (delta.latestChats && delta.latestChats.length > 0) {
+        const seen = new Set(prev.chatMessages.map((c) => c.id));
+        const additions = delta.latestChats.filter((c) => !seen.has(c.id));
+        if (additions.length > 0) {
+          nextChats = [...prev.chatMessages, ...additions].slice(-400);
+        }
+      }
+
+      let nextEvents = prev.events;
+      if (delta.latestEvents && delta.latestEvents.length > 0) {
+        const seen = new Set(prev.events.map((e) => e.id));
+        const additions = delta.latestEvents.filter((e) => !seen.has(e.id));
+        if (additions.length > 0) {
+          nextEvents = [...additions, ...prev.events].slice(0, 250);
+        }
+      }
+
+      const merged: PublicRoomSnapshot = {
+        ...prev,
+        room: {
+          ...prev.room,
+          status: delta.roomStatus,
+          updatedAt: delta.updatedAt,
+        },
+        auction: delta.auction,
+        members: delta.members ?? prev.members,
+        lots: nextLots,
+        bids: nextBids,
+        squads: nextSquads,
+        chatMessages: nextChats,
+        events: nextEvents,
+        serverNow: delta.serverNow,
+      };
+
+      applySnapshot(merged);
+
+      if (hadVersionGap) {
+        void fetchSnapshot();
+      }
     },
-    [upperCode, applySnapshot]
+    [applySnapshot, fetchSnapshot]
   );
 
   // Initial load & token hydration
@@ -123,9 +295,11 @@ export function RoomShell({ code }: { code: string }) {
     const headers: Record<string, string> = {};
     if (tok) headers["x-participant-token"] = tok;
 
+    const t0 = Date.now();
     fetch(`/api/rooms/${upperCode}`, { headers, cache: "no-store" })
       .then(async (res) => {
         if (!active) return;
+        const rttMs = Date.now() - t0;
         if (res.status === 404) {
           setNotFound(true);
           setLoading(false);
@@ -134,7 +308,7 @@ export function RoomShell({ code }: { code: string }) {
         if (!res.ok) return;
         const data = await res.json();
         if (!active) return;
-        applySnapshot(data.snapshot);
+        applySnapshot(adjustSnapshotClock(data.snapshot, rttMs), true);
         setMe(data.me ?? null);
         setConnected(true);
         if (tok) setToken(tok);
@@ -147,7 +321,7 @@ export function RoomShell({ code }: { code: string }) {
     return () => {
       active = false;
     };
-  }, [upperCode, applySnapshot]);
+  }, [upperCode, adjustSnapshotClock, applySnapshot]);
 
   // Real-time sync: Supabase Realtime Broadcast (+ fallback poll) in cloud, SSE locally
   useEffect(() => {
@@ -159,15 +333,23 @@ export function RoomShell({ code }: { code: string }) {
     const supabase = getSupabaseBrowser();
 
     if (supabase) {
-      // Cloud mode (Vercel + Supabase): avoid long-lived SSE lambdas that hit 300s timeout
+      // Cloud mode (Vercel + Supabase): apply Realtime delta broadcasts directly (0-hop)
       const channel = supabase
         .channel(`room:${upperCode}`)
-        .on("broadcast", { event: "room_sync" }, () => {
-          void fetchSnapshot();
+        .on("broadcast", { event: "room_sync" }, (msg) => {
+          const payload = (msg as { payload?: RoomSyncDelta })?.payload;
+          if (payload && payload.auction) {
+            applyDelta(payload);
+          } else {
+            void fetchSnapshot();
+          }
         })
         .subscribe((status) => {
           if (status === "SUBSCRIBED") {
+            realtimeSubscribedRef.current = true;
             setConnected(true);
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+            realtimeSubscribedRef.current = false;
           }
         });
 
@@ -175,7 +357,7 @@ export function RoomShell({ code }: { code: string }) {
         if (document.visibilityState === "visible") {
           void fetchSnapshot();
         }
-      }, 2500);
+      }, 3500);
 
       const onVisibility = () => {
         if (document.visibilityState === "visible") {
@@ -186,6 +368,7 @@ export function RoomShell({ code }: { code: string }) {
 
       return () => {
         closed = true;
+        realtimeSubscribedRef.current = false;
         if (pollTimer) clearInterval(pollTimer);
         document.removeEventListener("visibilitychange", onVisibility);
         supabase.removeChannel(channel);
@@ -241,36 +424,46 @@ export function RoomShell({ code }: { code: string }) {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [upperCode, fetchSnapshot, applySnapshot]);
+  }, [upperCode, fetchSnapshot, applySnapshot, applyDelta]);
 
-  const authedFetch = async (
-    path: string,
-    body?: Record<string, unknown>
-  ) => {
-    const tok = token ?? getStoredParticipantToken(upperCode);
-    const res = await fetch(path, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(tok ? { "x-participant-token": tok } : {}),
-      },
-      body: body ? JSON.stringify(body) : "{}",
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || "Action failed");
-    }
-    if (data.snapshot) {
-      applySnapshot(data.snapshot);
-      setMe((prev) =>
-        prev
-          ? data.snapshot.members.find((m: RoomMember) => m.id === prev.id) ??
-            prev
-          : prev
-      );
-    }
-    return data;
-  };
+  const authedFetch = useCallback(
+    async (path: string, body?: Record<string, unknown>) => {
+      pollAbortRef.current?.abort();
+      const tok = token ?? getStoredParticipantToken(upperCode);
+      const t0 = Date.now();
+      const res = await fetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(tok ? { "x-participant-token": tok } : {}),
+        },
+        body: body ? JSON.stringify(body) : "{}",
+      });
+      const rttMs = Date.now() - t0;
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Action failed");
+      }
+      if (data.snapshot) {
+        pollAbortRef.current?.abort();
+        applySnapshot(adjustSnapshotClock(data.snapshot, rttMs));
+      } else if (data.delta) {
+        pollAbortRef.current?.abort();
+        const delta = data.delta as RoomSyncDelta;
+        const srvMs = new Date(delta.serverNow).getTime();
+        const adjustedDelta =
+          rttMs > 0 && rttMs <= 4000 && !Number.isNaN(srvMs)
+            ? {
+                ...delta,
+                serverNow: new Date(srvMs + Math.round(rttMs / 2)).toISOString(),
+              }
+            : delta;
+        applyDelta(adjustedDelta);
+      }
+      return data;
+    },
+    [token, upperCode, applySnapshot, applyDelta, adjustSnapshotClock]
+  );
 
   if (loading) {
     return (
@@ -351,7 +544,7 @@ export function RoomShell({ code }: { code: string }) {
             onJoined={(nextSnap, newTok) => {
               setStoredParticipantToken(upperCode, newTok);
               setToken(newTok);
-              setSnapshot(nextSnap);
+              applySnapshot(nextSnap, true);
               setSwitchingRole(false);
               fetchSnapshot(newTok);
             }}
@@ -608,7 +801,12 @@ export function RoomShell({ code }: { code: string }) {
                   onHostAction={(p) =>
                     authedFetch(`/api/rooms/${upperCode}/host`, p)
                   }
-                  onTick={() => authedFetch(`/api/rooms/${upperCode}/tick`)}
+                  onTick={() =>
+                    authedFetch(`/api/rooms/${upperCode}/tick`, {
+                      expectedVersion: snapshot.auction.version,
+                      expectedUpdatedAt: snapshot.room.updatedAt,
+                    })
+                  }
                   onOpenTradeModal={(opts) => setTradeModalOpts(opts ?? {})}
                 />
               ))}

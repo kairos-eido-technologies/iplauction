@@ -570,6 +570,56 @@ Mystery Bowler,Afghanistan,BOWL,50,12,,18`;
     ).toBe(2);
     vi.useRealTimers();
   });
+
+  it("escalates 6 simultaneous bids from 6 different franchises without dropping or duplicating", async () => {
+    const created = await createRoom({
+      roomName: "6-Way Concurrent Bid Room",
+      hostDisplayName: "Owner1",
+      hostFranchiseCode: "CSK",
+      settings: {
+        seasonPool: "ipl-2025-mega",
+        startingPurseLakhs: 12000,
+        minSquadSize: 15,
+        maxSquadSize: 25,
+        maxOverseas: 8,
+        basePriceMode: "uniform_200l",
+        bidIncrementMode: "fixed_25l",
+        timerDurationSec: 15,
+        auctionFormat: "marquee_first",
+        enabledFranchises: ["CSK", "MI", "RCB", "KKR", "SRH", "RR"],
+        roastLevel: "savage",
+        tradeCardsPerTeam: 3,
+      },
+    });
+
+    const code = created.snapshot.room.code;
+    const tokens = [created.participantToken];
+    for (const fc of ["MI", "RCB", "KKR", "SRH", "RR"] as const) {
+      const joined = await joinOrUpdateMember({
+        code,
+        displayName: `Owner_${fc}`,
+        role: "player",
+        franchiseCode: fc,
+      });
+      tokens.push(joined.participantToken);
+    }
+
+    await executeHostAction(code, created.participantToken, {
+      action: "start_auction",
+    });
+
+    // Fire 6 simultaneous bids at the exact same tick
+    const results = await Promise.all(
+      tokens.map((tok) => placeBid({ code, participantToken: tok }))
+    );
+
+    const amounts = results.map((r) => r.amountLakhs).sort((a, b) => a - b);
+    expect(amounts).toEqual([200, 225, 250, 275, 300, 325]);
+
+    const finalSnap = (await getRoomSnapshot(code, created.participantToken)).snapshot;
+    expect(finalSnap.auction.currentBidLakhs).toBe(325);
+    expect(finalSnap.bids).toHaveLength(6);
+  });
 });
 
 afterEach(() => {

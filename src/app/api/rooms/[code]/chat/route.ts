@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { sendChatMessage } from "@/lib/server/auction-engine";
+import { snapshotToDelta } from "@/lib/server/store";
 
 const chatSchema = z.object({
   messageType: z.enum(["text", "gif", "reaction"]).default("text"),
@@ -30,7 +31,7 @@ export async function POST(
       content: parsed.content,
       gifUrl: parsed.gifUrl ?? null,
     });
-    return NextResponse.json({ snapshot });
+    return NextResponse.json({ delta: snapshotToDelta(snapshot, "chat") });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Failed to send message" },

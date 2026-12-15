@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { passCurrentLot } from "@/lib/server/auction-engine";
+import { snapshotToDelta } from "@/lib/server/store";
 
 export async function POST(
   req: Request,
@@ -15,7 +16,7 @@ export async function POST(
       );
     }
     const snapshot = await passCurrentLot({ code, participantToken: token });
-    return NextResponse.json({ snapshot });
+    return NextResponse.json({ delta: snapshotToDelta(snapshot, "lot") });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Unable to pass" },

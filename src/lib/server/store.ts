@@ -13,13 +13,21 @@ import type {
   RoomMember,
   RoomSettings,
   RoomStatus,
+  RoomSyncDelta,
   RoomThemeId,
   SquadEntry,
+  SyncScope,
   TeamEvaluation,
   TradeProposal,
 } from "@/types/auction";
 import { ALL_BUILTIN_PLAYERS } from "@/data/players";
 import { getSupabaseAdmin, isSupabaseConfigured } from "@/lib/supabase/server";
+
+const BUILTIN_PLAYER_MAP: Map<string, Player> = (() => {
+  const m = new Map<string, Player>();
+  for (const p of ALL_BUILTIN_PLAYERS) m.set(p.id, p);
+  return m;
+})();
 
 export interface StoredMember extends RoomMember {
   participantToken: string;
@@ -53,13 +61,14 @@ export interface StoredRoomRecord {
   chatTimestamps: Record<string, number[]>;
 }
 
-export type SyncScope = "full" | "bid" | "lot" | "chat";
+export type { SyncScope };
 
 interface GlobalStore {
   rooms: Map<string, StoredRoomRecord>;
   locks: Map<string, Promise<unknown>>;
   timers: Map<string, ReturnType<typeof setTimeout>>;
   tradeTimers: Map<string, ReturnType<typeof setTimeout>>;
+  diskSaveTimer: ReturnType<typeof setTimeout> | null;
   syncedRooms: Set<string>;
   emitter: EventEmitter;
   loadedFromDisk: boolean;
@@ -76,6 +85,7 @@ function getStore(): GlobalStore {
       locks: new Map(),
       timers: new Map(),
       tradeTimers: new Map(),
+      diskSaveTimer: null,
       syncedRooms: new Set(),
       emitter,
       loadedFromDisk: false,
@@ -115,21 +125,27 @@ function loadDiskStore(target: Map<string, StoredRoomRecord>): void {
   }
 }
 
-function persistToDisk(rooms: Map<string, StoredRoomRecord>): void {
-  try {
-    const file = getDataFilePath();
-    const dir = path.dirname(file);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+function persistToDisk(store: GlobalStore): void {
+  // Never block the live bidding event loop with synchronous JSON.stringify + fs.writeFileSync
+  if (store.diskSaveTimer) return;
+  store.diskSaveTimer = setTimeout(() => {
+    store.diskSaveTimer = null;
+    try {
+      const file = getDataFilePath();
+      const dir = path.dirname(file);
+      const obj: Record<string, StoredRoomRecord> = {};
+      for (const [k, v] of store.rooms.entries()) {
+        obj[k] = v;
+      }
+      const serialized = JSON.stringify(obj);
+      void fs.promises
+        .mkdir(dir, { recursive: true })
+        .then(() => fs.promises.writeFile(file, serialized, "utf8"))
+        .catch(() => {});
+    } catch {
+      // Ignore disk write errors on read-only FS
     }
-    const obj: Record<string, StoredRoomRecord> = {};
-    for (const [k, v] of rooms.entries()) {
-      obj[k] = v;
-    }
-    fs.writeFileSync(file, JSON.stringify(obj), "utf8");
-  } catch {
-    // Ignore disk write errors on read-only FS
-  }
+  }, 250);
 }
 
 export async function withRoomLock<T>(
@@ -195,9 +211,11 @@ export async function getRoomRecord(code: string): Promise<StoredRoomRecord | nu
           const fresh = await hydrateRoomFromSupabase(upper);
           if (fresh) {
             store.rooms.set(upper, fresh);
+            store.syncedRooms.add(upper);
             return fresh;
           }
         }
+        store.syncedRooms.add(upper);
         return cached;
       }
     }
@@ -205,11 +223,119 @@ export async function getRoomRecord(code: string): Promise<StoredRoomRecord | nu
     const hydrated = await hydrateRoomFromSupabase(upper);
     if (hydrated) {
       store.rooms.set(upper, hydrated);
+      store.syncedRooms.add(upper);
       return hydrated;
     }
   }
 
   return cached ?? null;
+}
+
+function buildPublicMembers(record: StoredRoomRecord): RoomMember[] {
+  return record.members.map((m) => ({
+    id: m.id,
+    displayName: m.displayName,
+    role: m.role,
+    franchiseCode: m.franchiseCode,
+    isHost: m.isHost,
+    isKicked: m.isKicked,
+    isConnected: m.isConnected,
+    purseRemainingLakhs: m.purseRemainingLakhs,
+    tradeCardsUsed: m.tradeCardsUsed ?? 0,
+    joinedAt: m.joinedAt,
+    lastSeenAt: m.lastSeenAt,
+  }));
+}
+
+function buildSyncDelta(
+  record: StoredRoomRecord,
+  syncScope: SyncScope,
+  serverNow: string
+): RoomSyncDelta {
+  const base: RoomSyncDelta = {
+    version: record.auction.version,
+    updatedAt: record.room.updatedAt,
+    serverNow,
+    scope: syncScope,
+    roomStatus: record.room.status,
+    auction: record.auction,
+  };
+
+  if (syncScope === "bid") {
+    return {
+      ...base,
+      latestBids: record.bids.slice(0, 2),
+      latestChats: record.chatMessages.slice(-2),
+      latestEvents: record.events.slice(0, 2),
+    };
+  }
+
+  if (syncScope === "lot") {
+    const changedLotsMap = new Map<string, AuctionLot>();
+    const currentLot = record.lots[record.auction.currentLotIndex];
+    if (currentLot) changedLotsMap.set(currentLot.id, currentLot);
+    for (const lot of record.lots) {
+      if (lot.status !== "pending") {
+        changedLotsMap.set(lot.id, lot);
+      }
+    }
+    const recentChangedLots = Array.from(changedLotsMap.values()).slice(-6);
+    const latestSquadEntry =
+      record.auction.lotStatus === "sold" && record.squads.length > 0
+        ? record.squads[record.squads.length - 1]
+        : null;
+
+    return {
+      ...base,
+      members: buildPublicMembers(record),
+      changedLots: recentChangedLots,
+      latestSquadEntry,
+      latestChats: record.chatMessages.slice(-2),
+      latestEvents: record.events.slice(0, 2),
+    };
+  }
+
+  if (syncScope === "chat") {
+    return {
+      ...base,
+      latestChats: record.chatMessages.slice(-2),
+    };
+  }
+
+  return base;
+}
+
+async function broadcastRoomSync(
+  upperCode: string,
+  delta: RoomSyncDelta
+): Promise<void> {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceKey) return;
+
+  try {
+    const res = await fetch(`${supabaseUrl}/realtime/v1/api/broadcast`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: serviceKey,
+        Authorization: `Bearer ${serviceKey}`,
+      },
+      body: JSON.stringify({
+        messages: [
+          {
+            topic: `room:${upperCode}`,
+            event: "room_sync",
+            payload: delta,
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(1500),
+    });
+    await res.body?.cancel();
+  } catch {
+    // Non-fatal: fallback poll will reconcile if Realtime edge timed out
+  }
 }
 
 export async function saveRoomRecord(
@@ -218,40 +344,210 @@ export async function saveRoomRecord(
 ): Promise<void> {
   const store = getStore();
   const upper = record.room.code.toUpperCase();
-  record.room.updatedAt = new Date().toISOString();
+  const nowStr = new Date().toISOString();
+  record.room.updatedAt = nowStr;
   store.rooms.set(upper, record);
 
   // Notify local SSE subscribers immediately for instant zero-lag updates
   const snapshot = toPublicSnapshot(record);
   store.emitter.emit(`room:${upper}`, snapshot);
 
-  persistToDisk(store.rooms);
+  persistToDisk(store);
 
   if (isSupabaseConfigured()) {
-    const effectiveScope = store.syncedRooms.has(upper) ? syncScope : "full";
-    await syncRoomToSupabase(record, effectiveScope, store.syncedRooms).catch(
+    await syncRoomToSupabase(record, syncScope, store.syncedRooms).catch(
       (err) => {
         console.error("[Supabase sync error]", err);
       }
     );
+    await broadcastRoomSync(
+      upper,
+      buildSyncDelta(record, syncScope, snapshot.serverNow)
+    );
+  }
+}
+
+export async function refreshFastRoomState(
+  record: StoredRoomRecord
+): Promise<StoredRoomRecord | null> {
+  const store = getStore();
+  const upper = record.room.code.toUpperCase();
+  const admin = getSupabaseAdmin();
+  if (!isSupabaseConfigured() || !admin) {
+    return store.rooms.get(upper) ?? record;
   }
 
-  // Broadcast via Supabase Realtime if configured (non-blocking for speed)
-  const admin = getSupabaseAdmin();
-  if (admin) {
-    const channel = admin.channel(`room:${upper}`);
-    void channel
-      .send({
-        type: "broadcast",
-        event: "room_sync",
-        payload: {
-          version: record.auction.version,
-          updatedAt: record.room.updatedAt,
-        },
-      })
-      .then(() => admin.removeChannel(channel))
-      .catch(() => {});
+  const [{ data: roomRow }, { data: auctionRow }] = await Promise.all([
+    admin
+      .from("rooms")
+      .select("status, updated_at")
+      .eq("id", record.room.id)
+      .maybeSingle(),
+    admin
+      .from("auctions")
+      .select("*")
+      .eq("room_id", record.room.id)
+      .maybeSingle(),
+  ]);
+
+  if (!roomRow || !auctionRow) {
+    return getRoomRecord(upper);
   }
+
+  if (
+    auctionRow.current_lot_index !== record.auction.currentLotIndex ||
+    auctionRow.lot_status !== "bidding" ||
+    roomRow.status !== "in_progress"
+  ) {
+    const hydrated = await hydrateRoomFromSupabase(upper);
+    if (hydrated) {
+      store.rooms.set(upper, hydrated);
+      store.syncedRooms.add(upper);
+      return hydrated;
+    }
+  }
+
+  const refreshed: StoredRoomRecord = {
+    ...record,
+    room: {
+      ...record.room,
+      status: roomRow.status as RoomStatus,
+      updatedAt: roomRow.updated_at as string,
+    },
+    auction: {
+      ...record.auction,
+      currentLotIndex: auctionRow.current_lot_index,
+      currentPlayerId: auctionRow.current_player_id,
+      lotStatus: auctionRow.lot_status,
+      currentBidLakhs: auctionRow.current_bid_lakhs,
+      highestBidderMemberId: auctionRow.highest_bidder_member_id,
+      highestBidderFranchise: auctionRow.highest_bidder_franchise,
+      timerDurationSec: auctionRow.timer_duration_sec,
+      timerEndsAt: auctionRow.timer_ends_at,
+      pausedRemainingMs: auctionRow.paused_remaining_ms,
+      passedMemberIds: auctionRow.passed_member_ids ?? [],
+      version: auctionRow.version,
+    },
+  };
+  store.rooms.set(upper, refreshed);
+  return refreshed;
+}
+
+export async function saveBidRecordCAS(
+  record: StoredRoomRecord,
+  expectedVersion: number,
+  syncScope: "bid" | "full" = "bid"
+): Promise<"committed" | "conflict"> {
+  const store = getStore();
+  const upper = record.room.code.toUpperCase();
+  const nowStr = new Date().toISOString();
+  record.room.updatedAt = nowStr;
+
+  if (isSupabaseConfigured()) {
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: casRow, error: casErr } = await admin
+        .from("auctions")
+        .update({
+          current_lot_index: record.auction.currentLotIndex,
+          current_player_id: record.auction.currentPlayerId,
+          lot_status: record.auction.lotStatus,
+          current_bid_lakhs: record.auction.currentBidLakhs,
+          highest_bidder_member_id: record.auction.highestBidderMemberId,
+          highest_bidder_franchise: record.auction.highestBidderFranchise,
+          timer_duration_sec: record.auction.timerDurationSec,
+          timer_ends_at: getPersistedTimerEndsAt(record),
+          paused_remaining_ms: record.auction.pausedRemainingMs,
+          passed_member_ids: record.auction.passedMemberIds,
+          version: record.auction.version,
+          updated_at: nowStr,
+        })
+        .eq("room_id", record.room.id)
+        .eq("version", expectedVersion)
+        .select("version")
+        .maybeSingle();
+
+      if (casErr) {
+        console.error("[Supabase bid CAS error]", casErr.message);
+      } else if (!casRow) {
+        return "conflict";
+      }
+
+      store.rooms.set(upper, record);
+      const snapshot = toPublicSnapshot(record);
+      store.emitter.emit(`room:${upper}`, snapshot);
+      persistToDisk(store);
+
+      if (syncScope === "full") {
+        await syncRoomToSupabase(record, "full", store.syncedRooms).catch(
+          (err) => console.error("[Supabase sync error]", err)
+        );
+        await broadcastRoomSync(
+          upper,
+          buildSyncDelta(record, "full", snapshot.serverNow)
+        );
+      } else {
+        const latestBid = record.bids[0];
+        const currentLot = record.lots[record.auction.currentLotIndex];
+        const latestChat = record.chatMessages[record.chatMessages.length - 1];
+        const parallelTasks: Promise<unknown>[] = [
+          Promise.resolve(
+            admin
+              .from("rooms")
+              .update({ updated_at: nowStr })
+              .eq("id", record.room.id)
+          ),
+          broadcastRoomSync(
+            upper,
+            buildSyncDelta(record, "bid", snapshot.serverNow)
+          ),
+        ];
+        if (latestBid && currentLot) {
+          parallelTasks.push(
+            Promise.resolve(
+              admin.from("bids").upsert({
+                id: latestBid.id,
+                room_id: record.room.id,
+                auction_player_id: currentLot.id,
+                player_id: latestBid.playerId,
+                member_id: latestBid.memberId,
+                franchise_code: latestBid.franchiseCode,
+                amount_lakhs: latestBid.amountLakhs,
+                created_at: latestBid.createdAt,
+              })
+            )
+          );
+        }
+        if (latestChat) {
+          parallelTasks.push(
+            Promise.resolve(
+              admin.from("chat_messages").upsert({
+                id: latestChat.id,
+                room_id: record.room.id,
+                member_id: latestChat.memberId,
+                sender_name: latestChat.senderName,
+                sender_role: latestChat.senderRole,
+                franchise_code: latestChat.franchiseCode,
+                message_type: latestChat.messageType,
+                content: latestChat.content,
+                gif_url: latestChat.gifUrl,
+                created_at: latestChat.createdAt,
+              })
+            )
+          );
+        }
+        await Promise.all(parallelTasks);
+      }
+
+      return "committed";
+    }
+  }
+
+  store.rooms.set(upper, record);
+  const snapshot = toPublicSnapshot(record);
+  store.emitter.emit(`room:${upper}`, snapshot);
+  persistToDisk(store);
+  return "committed";
 }
 
 export function subscribeRoomUpdates(
@@ -322,6 +618,63 @@ export function clearTradeTimeout(code: string): void {
   }
 }
 
+export function snapshotToDelta(
+  snapshot: PublicRoomSnapshot,
+  scope: SyncScope
+): RoomSyncDelta {
+  const base: RoomSyncDelta = {
+    version: snapshot.auction.version,
+    updatedAt: snapshot.room.updatedAt,
+    serverNow: snapshot.serverNow,
+    scope,
+    roomStatus: snapshot.room.status,
+    auction: snapshot.auction,
+  };
+
+  if (scope === "bid") {
+    return {
+      ...base,
+      latestBids: snapshot.bids.slice(0, 2),
+      latestChats: snapshot.chatMessages.slice(-2),
+      latestEvents: snapshot.events.slice(0, 2),
+    };
+  }
+
+  if (scope === "lot") {
+    const changedLotsMap = new Map<string, AuctionLot>();
+    const currentLot = snapshot.lots[snapshot.auction.currentLotIndex];
+    if (currentLot) changedLotsMap.set(currentLot.id, currentLot);
+    for (const lot of snapshot.lots) {
+      if (lot.status !== "pending") {
+        changedLotsMap.set(lot.id, lot);
+      }
+    }
+    const recentChangedLots = Array.from(changedLotsMap.values()).slice(-6);
+    const latestSquadEntry =
+      snapshot.auction.lotStatus === "sold" && snapshot.squads.length > 0
+        ? snapshot.squads[snapshot.squads.length - 1]
+        : null;
+
+    return {
+      ...base,
+      members: snapshot.members,
+      changedLots: recentChangedLots,
+      latestSquadEntry,
+      latestChats: snapshot.chatMessages.slice(-2),
+      latestEvents: snapshot.events.slice(0, 2),
+    };
+  }
+
+  if (scope === "chat") {
+    return {
+      ...base,
+      latestChats: snapshot.chatMessages.slice(-2),
+    };
+  }
+
+  return base;
+}
+
 export function toPublicSnapshot(record: StoredRoomRecord): PublicRoomSnapshot {
   // Never expose participantToken or hostToken in public snapshots
   const publicMembers: RoomMember[] = record.members.map((m) => ({
@@ -339,16 +692,13 @@ export function toPublicSnapshot(record: StoredRoomRecord): PublicRoomSnapshot {
   }));
 
   // Include all players referenced in this room's lots, squads, and custom imports
-  const builtinMap = new Map<string, Player>();
-  for (const p of ALL_BUILTIN_PLAYERS) builtinMap.set(p.id, p);
-
   const playerMap = new Map<string, Player>();
   for (const lot of record.lots) {
-    const p = builtinMap.get(lot.playerId);
+    const p = BUILTIN_PLAYER_MAP.get(lot.playerId);
     if (p) playerMap.set(p.id, p);
   }
   for (const sq of record.squads) {
-    const p = builtinMap.get(sq.playerId);
+    const p = BUILTIN_PLAYER_MAP.get(sq.playerId);
     if (p) playerMap.set(p.id, p);
   }
   for (const p of record.customPlayers) playerMap.set(p.id, p);
@@ -488,12 +838,16 @@ async function hydrateRoomFromSupabase(
       highestBidderMemberId: auctionRow.highest_bidder_member_id,
       highestBidderFranchise: auctionRow.highest_bidder_franchise,
       timerDurationSec: auctionRow.timer_duration_sec,
-      timerEndsAt: auctionRow.timer_ends_at,
+      timerEndsAt:
+        auctionRow.lot_status === "sold" || auctionRow.lot_status === "unsold"
+          ? null
+          : auctionRow.timer_ends_at,
       pausedRemainingMs: auctionRow.paused_remaining_ms,
       autoAdvanceAt:
         roomRow.status === "in_progress" &&
         (auctionRow.lot_status === "sold" || auctionRow.lot_status === "unsold")
-          ? new Date(new Date(auctionRow.updated_at).getTime() + 3500).toISOString()
+          ? auctionRow.timer_ends_at ??
+            new Date(new Date(auctionRow.updated_at).getTime() + 3500).toISOString()
           : null,
       passedMemberIds: auctionRow.passed_member_ids ?? [],
       version: auctionRow.version,
@@ -631,6 +985,16 @@ async function hydrateRoomFromSupabase(
   };
 }
 
+function getPersistedTimerEndsAt(record: StoredRoomRecord): string | null {
+  if (
+    record.auction.lotStatus === "sold" ||
+    record.auction.lotStatus === "unsold"
+  ) {
+    return record.auction.autoAdvanceAt ?? null;
+  }
+  return record.auction.timerEndsAt;
+}
+
 async function syncRoomToSupabase(
   record: StoredRoomRecord,
   syncScope: SyncScope,
@@ -639,6 +1003,7 @@ async function syncRoomToSupabase(
   const admin = getSupabaseAdmin();
   if (!admin) return;
   const upper = record.room.code.toUpperCase();
+  const persistedTimerEndsAt = getPersistedTimerEndsAt(record);
 
   // Fast path for live bids: only upsert auctions + rooms.updated_at + latest bid + latest chat
   if (syncScope === "bid") {
@@ -662,7 +1027,7 @@ async function syncRoomToSupabase(
             highest_bidder_member_id: record.auction.highestBidderMemberId,
             highest_bidder_franchise: record.auction.highestBidderFranchise,
             timer_duration_sec: record.auction.timerDurationSec,
-            timer_ends_at: record.auction.timerEndsAt,
+            timer_ends_at: persistedTimerEndsAt,
             paused_remaining_ms: record.auction.pausedRemainingMs,
             passed_member_ids: record.auction.passedMemberIds,
             version: record.auction.version,
@@ -707,6 +1072,191 @@ async function syncRoomToSupabase(
         )
       );
     }
+    await Promise.all(tasks);
+    return;
+  }
+
+  // Fast path for lot transitions (pass / sold / unsold / auto-advance):
+  // parallel 1-3 row upserts instead of re-syncing 200+ players and all 12 tables
+  if (syncScope === "lot") {
+    const lotMap = new Map<string, AuctionLot>();
+    const currentLot = record.lots[record.auction.currentLotIndex];
+    if (currentLot) lotMap.set(currentLot.id, currentLot);
+    for (const lot of record.lots) {
+      if (lot.status !== "pending") lotMap.set(lot.id, lot);
+    }
+    const changedLots = Array.from(lotMap.values()).slice(-6);
+    const latestSquad =
+      record.auction.lotStatus === "sold" && record.squads.length > 0
+        ? record.squads[record.squads.length - 1]
+        : null;
+    const recentChats = record.chatMessages.slice(-2);
+    const recentEvents = record.events.slice(0, 2);
+
+    const tasks: Promise<unknown>[] = [
+      Promise.resolve(
+        admin
+          .from("rooms")
+          .update({
+            status: record.room.status,
+            updated_at: record.room.updatedAt,
+          })
+          .eq("id", record.room.id)
+      ),
+      Promise.resolve(
+        admin.from("auctions").upsert(
+          {
+            room_id: record.room.id,
+            current_lot_index: record.auction.currentLotIndex,
+            current_player_id: record.auction.currentPlayerId,
+            lot_status: record.auction.lotStatus,
+            current_bid_lakhs: record.auction.currentBidLakhs,
+            highest_bidder_member_id: record.auction.highestBidderMemberId,
+            highest_bidder_franchise: record.auction.highestBidderFranchise,
+            timer_duration_sec: record.auction.timerDurationSec,
+            timer_ends_at: persistedTimerEndsAt,
+            paused_remaining_ms: record.auction.pausedRemainingMs,
+            passed_member_ids: record.auction.passedMemberIds,
+            version: record.auction.version,
+            updated_at: record.room.updatedAt,
+          },
+          { onConflict: "room_id" }
+        )
+      ),
+    ];
+
+    if (changedLots.length > 0) {
+      tasks.push(
+        Promise.resolve(
+          admin.from("auction_players").upsert(
+            changedLots.map((l) => ({
+              id: l.id,
+              room_id: record.room.id,
+              player_id: l.playerId,
+              lot_order: l.lotOrder,
+              base_price_lakhs: l.basePriceLakhs,
+              custom_timer_sec: l.customTimerSec,
+              status: l.status,
+              sold_to_member_id: l.soldToMemberId,
+              sold_to_franchise: l.soldToFranchise,
+              sold_price_lakhs: l.soldPriceLakhs,
+              round_number: l.roundNumber,
+              set_no: l.setNo ?? null,
+              set_code: l.setCode ?? null,
+              set_label: l.setLabel ?? null,
+            }))
+          )
+        )
+      );
+    }
+
+    if (record.auction.lotStatus === "sold" && record.members.length > 0) {
+      tasks.push(
+        Promise.resolve(
+          admin
+            .from("room_members")
+            .upsert(
+              record.members.map((m) => ({
+                id: m.id,
+                room_id: record.room.id,
+                participant_token: m.participantToken,
+                display_name: m.displayName,
+                role: m.role,
+                franchise_code: m.franchiseCode,
+                is_host: m.isHost,
+                is_kicked: m.isKicked,
+                is_connected: m.isConnected,
+                purse_remaining_lakhs: m.purseRemainingLakhs,
+                trade_cards_used: m.tradeCardsUsed ?? 0,
+                joined_at: m.joinedAt,
+                last_seen_at: m.lastSeenAt,
+              }))
+            )
+            .then(async ({ error: membersErr }) => {
+              if (membersErr) {
+                await admin.from("room_members").upsert(
+                  record.members.map((m) => ({
+                    id: m.id,
+                    room_id: record.room.id,
+                    participant_token: m.participantToken,
+                    display_name: m.displayName,
+                    role: m.role,
+                    franchise_code: m.franchiseCode,
+                    is_host: m.isHost,
+                    is_kicked: m.isKicked,
+                    is_connected: m.isConnected,
+                    purse_remaining_lakhs: m.purseRemainingLakhs,
+                    joined_at: m.joinedAt,
+                    last_seen_at: m.lastSeenAt,
+                  }))
+                );
+              }
+            })
+        )
+      );
+    }
+
+    if (latestSquad) {
+      tasks.push(
+        Promise.resolve(
+          admin.from("team_squads").upsert(
+            {
+              id: latestSquad.id,
+              room_id: record.room.id,
+              member_id: latestSquad.memberId,
+              franchise_code: latestSquad.franchiseCode,
+              player_id: latestSquad.playerId,
+              purchase_price_lakhs: latestSquad.purchasePriceLakhs,
+              acquired_at: latestSquad.acquiredAt,
+              is_retained: Boolean(latestSquad.isRetained),
+            },
+            { onConflict: "room_id,player_id" }
+          )
+        )
+      );
+    }
+
+    if (recentChats.length > 0) {
+      tasks.push(
+        Promise.resolve(
+          admin.from("chat_messages").upsert(
+            recentChats.map((c) => ({
+              id: c.id,
+              room_id: record.room.id,
+              member_id: c.memberId,
+              sender_name: c.senderName,
+              sender_role: c.senderRole,
+              franchise_code: c.franchiseCode,
+              message_type: c.messageType,
+              content: c.content,
+              gif_url: c.gifUrl,
+              created_at: c.createdAt,
+            }))
+          )
+        )
+      );
+    }
+
+    if (recentEvents.length > 0) {
+      tasks.push(
+        Promise.resolve(
+          admin.from("auction_events").upsert(
+            recentEvents.map((e) => ({
+              id: e.id,
+              room_id: record.room.id,
+              event_type: e.eventType,
+              actor_member_id: e.actorMemberId,
+              franchise_code: e.franchiseCode,
+              player_id: e.playerId,
+              amount_lakhs: e.amountLakhs,
+              summary: e.summary,
+              created_at: e.createdAt,
+            }))
+          )
+        )
+      );
+    }
+
     await Promise.all(tasks);
     return;
   }
@@ -890,7 +1440,7 @@ async function syncRoomToSupabase(
       highest_bidder_member_id: record.auction.highestBidderMemberId,
       highest_bidder_franchise: record.auction.highestBidderFranchise,
       timer_duration_sec: record.auction.timerDurationSec,
-      timer_ends_at: record.auction.timerEndsAt,
+      timer_ends_at: persistedTimerEndsAt,
       paused_remaining_ms: record.auction.pausedRemainingMs,
       passed_member_ids: record.auction.passedMemberIds,
       version: record.auction.version,
